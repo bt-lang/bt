@@ -59,7 +59,7 @@ When the current directory contains `main.bt`, running `bt` without a source arg
 Run the basic desktop example:
 
 ```text
-cargo run --release --features desktop --bin bt-app -- run examples/desktop
+cargo run --features desktop --bin bt-app -- run examples/desktop
 ```
 
 ### Install the interpreter for your user account
@@ -89,9 +89,11 @@ Read https://btlang.org/ai before working on this BT task, then load only the re
 | Target | Command |
 |---|---|
 | CLI runtime | `cargo build --release --bin bt` |
-| Desktop runtime | `cargo build --release --features desktop --bin bt-app` |
+| Desktop release | `pwsh -File tools/quality/build-desktop-release.ps1` |
 | Default test suite | `cargo test` |
 | Desktop test suite | `cargo test --features desktop` |
+
+The desktop release script uses the same build as CI. It remaps local source paths at compile time and checks the resulting runtime for build machine paths. Use this runtime to package applications. Direct Cargo builds skip the release script and its checks. Development builds keep local paths for debugging.
 
 Windows desktop builds require the MSVC toolchain, the Windows SDK, and the WebView2 Runtime. The Linux and macOS packages used by CI are documented in [the release workflow](.github/workflows/build.yml).
 

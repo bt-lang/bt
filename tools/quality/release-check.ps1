@@ -65,7 +65,7 @@ try {
     Invoke-GateCommand -Title "debug CLI build" -Command { cargo build --locked --bin bt }
     Invoke-GateCommand -Title "release CLI build" -Command { cargo build --locked --release --bin bt }
     if (-not $SkipDesktop) {
-        Invoke-GateCommand -Title "release desktop build" -Command { cargo build --locked --release --features desktop --bin bt-app }
+        Invoke-GateCommand -Title "release desktop build" -Command { ./tools/quality/build-desktop-release.ps1 }
     }
 
     $debugBt = Join-Path $RepoRoot ("target/debug/bt" + $ExeSuffix)

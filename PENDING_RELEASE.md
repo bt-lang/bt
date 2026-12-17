@@ -7,6 +7,8 @@ official website update page, then restore this file to this empty template.
 
 ## English
 
+- 2026-12-17: Official `bt-app` builds remap local source paths and check the runtime for build machine directories. Rebuild existing desktop applications with the new runtime to remove those paths. Development builds retain local paths for debugging.
+
 - 2026-12-17: `bt-app build` and `bt-app pack` now encrypt compressed resources in BTR v2 by default, without an app.json switch. Rebuild older packages from source and open standalone v2 files with a matching runtime. Existing self-contained executables keep their own runtime. Running a development directory or its `index.html` still uses ordinary source files. Packaged desktop scripts and includes can run in memory, while native components and local server mode may require temporary files. Packaged WebViews can no longer request backend scripts through the resource protocol. Offline protection does not provide publisher authentication or a safe place for credentials.
 
 - 2026-11-05: Reuse temporary register slots across expressions and release values after their last use to reduce memory held by long-running frames. Store local variables and parameters directly in function frames until a closure captures them. Loop jumps that stay inside a `try` block now preserve its `catch` handler. Keep the handle returned by `process(...).child()` while its managed child needs to run, since discarding the last handle can now terminate the child before the frame exits.
@@ -67,6 +69,8 @@ official website update page, then restore this file to this empty template.
   preserving the distinction from explicit `null`.
 
 ## 简体中文
+
+- 2026-12-17：`bt-app` 正式构建会映射本机源码路径，并检查运行时是否残留构建机目录。已有桌面应用需使用新运行时重新打包才能去除这些路径。开发版保留本机路径，便于调试。
 
 - 2026-12-17：`bt-app build` 和 `bt-app pack` 默认将压缩资源加密为 BTR v2，无需在 app.json 中配置开关。旧包需从源码重新打包，独立的 v2 文件需使用配套运行时打开。已有独立可执行文件继续使用自带的运行时。直接运行开发目录或其中的 `index.html` 仍读取普通源码文件。打包后的桌面脚本和包含文件可在内存中执行，原生组件和本地服务模式可能需要临时文件。打包后的 WebView 无法再使用资源协议请求后端脚本。离线加密无法验证发布者身份，包内不应存放私密凭据。
 

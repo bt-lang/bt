@@ -557,10 +557,31 @@ fn {name}(value) {{
     )
 }
 
+/// Resolve the SDK beside a desktop release without embedding its build machine's checkout.
+fn scaffold_sdk_path() -> PathBuf {
+    const SDK: &str = "crates/bt-extension-sdk";
+    #[cfg(any(debug_assertions, not(feature = "desktop")))]
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    #[cfg(all(not(debug_assertions), feature = "desktop"))]
+    let root = {
+        let mut dir = std::env::current_exe().unwrap_or_default();
+        dir.pop();
+        // A runtime inside the checkout can still scaffold against the local SDK.
+        if dir.ends_with("target/release") {
+            if let Some(repo) = dir.ancestors().nth(2) {
+                if repo.join(SDK).join("Cargo.toml").is_file() {
+                    return repo.join(SDK);
+                }
+            }
+        }
+        dir
+    };
+    root.join(SDK)
+}
+
 /// Generates the Cargo configuration scaffold for a WASM Rust SDK extension.
 fn scaffold_wasm_cargo_toml(name: &str) -> String {
-    let sdk_path =
-        bt_path::path_text(&Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/bt-extension-sdk"));
+    let sdk_path = bt_path::path_text(&scaffold_sdk_path());
     format!(
         r#"[package]
 name = "{name}"

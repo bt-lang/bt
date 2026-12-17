@@ -59,7 +59,7 @@ cargo run --release --bin bt -- -c examples/compat/empty-null.bt
 运行基础桌面示例：
 
 ```text
-cargo run --release --features desktop --bin bt-app -- run examples/desktop
+cargo run --features desktop --bin bt-app -- run examples/desktop
 ```
 
 ### 为当前用户安装解释器
@@ -89,9 +89,11 @@ cargo run --release --features desktop --bin bt-app -- run examples/desktop
 | 目标 | 命令 |
 |---|---|
 | CLI 运行时 | `cargo build --release --bin bt` |
-| 桌面运行时 | `cargo build --release --features desktop --bin bt-app` |
+| 桌面运行时正式版 | `pwsh -File tools/quality/build-desktop-release.ps1` |
 | 默认测试 | `cargo test` |
 | 桌面功能测试 | `cargo test --features desktop` |
+
+桌面正式版脚本与 CI 使用同一套构建流程。脚本在编译时映射本机源码路径，并检查生成的运行时是否仍含构建机路径。请使用该运行时打包应用。直接调用 Cargo 会跳过正式版脚本和路径检查。开发版保留本机路径，便于调试。
 
 Windows 桌面构建需要 MSVC 工具链、Windows SDK 和 WebView2 Runtime。CI 使用的 Linux、macOS 依赖可查看[发布工作流](.github/workflows/build.yml)。
 

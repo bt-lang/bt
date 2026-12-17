@@ -286,7 +286,7 @@ function Get-DistributionLicenseText {
 }
 
 function Get-NativeNotice {
-    $metadataRaw = & cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --features desktop
+    $metadataRaw = & cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --features desktop,tauri/custom-protocol
     if ($LASTEXITCODE -ne 0) {
         throw "Unable to resolve the locked Windows desktop dependency graph."
     }
@@ -513,9 +513,9 @@ if ($ReleaseProfile) {
                 @{
                     Programs = "bt.exe and bt-app.exe"
                     Target = "x86_64-pc-windows-msvc"
-                    Features = @("desktop")
+                    Features = @("desktop", "tauri/custom-protocol")
                     NoDefaultFeatures = $false
-                    FeatureDescription = "default (extensions, ffi) + desktop"
+                    FeatureDescription = "default (extensions, ffi) + desktop + tauri/custom-protocol"
                 }
             )
         }
@@ -533,9 +533,9 @@ if ($ReleaseProfile) {
                 @{
                     Programs = "bt-app"
                     Target = "x86_64-unknown-linux-gnu"
-                    Features = @("desktop")
+                    Features = @("desktop", "tauri/custom-protocol")
                     NoDefaultFeatures = $false
-                    FeatureDescription = "default (extensions, ffi) + desktop"
+                    FeatureDescription = "default (extensions, ffi) + desktop + tauri/custom-protocol"
                 }
             )
         }
@@ -546,9 +546,9 @@ if ($ReleaseProfile) {
                 @{
                     Programs = "bt and bt-app"
                     Target = "aarch64-apple-darwin"
-                    Features = @("desktop")
+                    Features = @("desktop", "tauri/custom-protocol")
                     NoDefaultFeatures = $false
-                    FeatureDescription = "default (extensions, ffi) + desktop"
+                    FeatureDescription = "default (extensions, ffi) + desktop + tauri/custom-protocol"
                 }
             )
         }
@@ -559,9 +559,9 @@ if ($ReleaseProfile) {
                 @{
                     Programs = "bt and bt-app"
                     Target = "x86_64-apple-darwin"
-                    Features = @("desktop")
+                    Features = @("desktop", "tauri/custom-protocol")
                     NoDefaultFeatures = $false
-                    FeatureDescription = "default (extensions, ffi) + desktop"
+                    FeatureDescription = "default (extensions, ffi) + desktop + tauri/custom-protocol"
                 }
             )
         }

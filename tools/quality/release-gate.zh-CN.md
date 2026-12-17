@@ -40,6 +40,7 @@
 - `cargo check --locked --workspace --all-targets --all-features`；工作区 lint 将
   warning 视为错误。
 - Debug/Release CLI、当前平台桌面 Release、关键示例回归和性能基线。
+- `tools/quality/build-desktop-release.ps1` 在编译桌面运行时时映射源码路径，并检查可执行文件中是否残留本机用户目录、源码目录、构建目录、Cargo 目录和 Rust 工具链目录。可在构建机上为同一脚本传入 `-VerifyOnly <文件>` 检查已打包的应用，无需重新编译。
 - 通过 `git archive` 产生不含 Git 历史的干净公开导出树。
 - Gitleaks 扫描导出文件树，并将 `.bts`/`.btr`/`.zip` 递归解包两层后
   再扫描。

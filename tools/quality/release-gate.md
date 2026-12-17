@@ -41,8 +41,8 @@ The complete gate enforces:
 - `cargo test --locked` and `cargo test --locked --features desktop`.
 - `cargo check --locked --workspace --all-targets --all-features`; warnings
   are denied by workspace lint configuration.
-- Debug and release CLI builds, the platform desktop release build, critical
-  example regressions, and the performance baseline.
+- Debug and release CLI builds, the platform desktop release build, critical example regressions, and the performance baseline.
+- `tools/quality/build-desktop-release.ps1` builds the desktop runtime with portable source locations and checks the executable for local home, checkout, build, Cargo and Rust toolchain paths. Run the same script with `-VerifyOnly <file>` to check a packaged application on its build machine without recompiling.
 - A clean `git archive` public export with no Git history.
 - Gitleaks scans of the exported tracked tree and of `.bts`, `.btr`, and `.zip`
   contents expanded through two archive levels.
