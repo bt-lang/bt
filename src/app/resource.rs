@@ -1,5 +1,4 @@
 use crate::bundle::package::BtrPackage;
-use crate::bundle::vfs::VirtualFileSystem;
 use crate::error::BtError;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -22,10 +21,7 @@ pub enum ResourceSource {
     /// Development mode, read from the project directory.
     Directory(PathBuf),
 
-    /// Legacy packaged mode, read from the uncompressed bundle appended to the executable.
-    Bundle(VirtualFileSystem),
-
-    /// BTR mode, read on demand from a standalone file or ZIP container appended to the executable.
+    /// BTR mode, read on demand from a standalone file or encrypted container appended to the executable.
     Btr(BtrPackage),
 
     /// Setup mode, read from resources embedded at compile time.
@@ -41,10 +37,6 @@ impl ResourceSource {
                 let path = checked_directory_path(project_dir, path)?;
                 Ok(fs::read(path)?)
             }
-            ResourceSource::Bundle(vfs) => vfs
-                .read(path)
-                .map(|bytes| bytes.to_vec())
-                .ok_or_else(|| BtError::Bundle(format!("Bundle file does not exist: {}", path))),
             ResourceSource::Btr(package) => package.read(path),
             ResourceSource::Embedded(resources) => resources
                 .iter()
@@ -74,7 +66,6 @@ impl ResourceSource {
             ResourceSource::Directory(project_dir) => checked_directory_path(project_dir, path)
                 .map(|path| path.is_file())
                 .unwrap_or(false),
-            ResourceSource::Bundle(vfs) => vfs.exists(path),
             ResourceSource::Btr(package) => package.exists(path),
             ResourceSource::Embedded(resources) => {
                 resources.iter().any(|resource| resource.path == path)
@@ -86,7 +77,6 @@ impl ResourceSource {
     pub fn list(&self) -> Vec<String> {
         match self {
             ResourceSource::Directory(project_dir) => list_directory_files(project_dir),
-            ResourceSource::Bundle(vfs) => vfs.list(),
             ResourceSource::Btr(package) => package.list(),
             ResourceSource::Embedded(resources) => {
                 let mut files: Vec<String> = resources

@@ -5,36 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Result of building a bundle.
-#[cfg(test)]
-pub struct BuiltBundle {
-    /// Version 1 uncompressed bundle bytes, used only for legacy-format compatibility tests.
-    #[allow(dead_code)]
-    pub bytes: Vec<u8>,
-    /// Ordered file list for a version 1 bundle.
-    pub file_names: Vec<String>,
-}
-
-/// Builds a version 1 uncompressed bundle from the resources in app.json.
-#[cfg(test)]
-pub fn build_bundle(project_dir: &Path, config: &AppJson) -> Result<BuiltBundle, BtError> {
-    let files = collect_resource_files(project_dir, config)?;
-    let mut entries = Vec::with_capacity(files.len());
-    let mut total_content_len = 0usize;
-    for (name, path) in files {
-        let content = fs::read(&path).map_err(|err| {
-            BtError::Io(std::io::Error::new(
-                err.kind(),
-                format!("Failed to read resource `{}`: {}", path.display(), err),
-            ))
-        })?;
-        total_content_len = total_content_len.saturating_add(content.len());
-        entries.push((name, content));
-    }
-
-    serialize_bundle(entries, total_content_len)
-}
-
 /// Collects, deduplicates, and sorts the resource files to include in the bundle.
 pub fn collect_resource_files(
     project_dir: &Path,
@@ -313,44 +283,6 @@ fn add_checked_file(
     Ok(())
 }
 
-/// Serializes the version 1 bundle format.
-#[cfg(test)]
-fn serialize_bundle(
-    entries: Vec<(String, Vec<u8>)>,
-    total_content_len: usize,
-) -> Result<BuiltBundle, BtError> {
-    let file_count = u32::try_from(entries.len())
-        .map_err(|_| BtError::Bundle("Bundle file count exceeds the u32 limit".to_string()))?;
-    let mut capacity = 4usize.saturating_add(total_content_len);
-    for (name, content) in &entries {
-        capacity = capacity
-            .saturating_add(2)
-            .saturating_add(name.len())
-            .saturating_add(8)
-            .saturating_add(content.len());
-    }
-
-    let mut bytes = Vec::with_capacity(capacity);
-    bytes.extend_from_slice(&file_count.to_le_bytes());
-    let mut file_names = Vec::with_capacity(entries.len());
-    for (name, content) in entries {
-        let name_bytes = name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-            BtError::Bundle(format!(
-                "Bundle file name is too long and exceeds the u16 limit: {}",
-                name
-            ))
-        })?;
-        bytes.extend_from_slice(&name_len.to_le_bytes());
-        bytes.extend_from_slice(name_bytes);
-        bytes.extend_from_slice(&(content.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&content);
-        file_names.push(name);
-    }
-
-    Ok(BuiltBundle { bytes, file_names })
-}
-
 /// Returns whether a resource entry contains glob metacharacters.
 fn contains_glob(pattern: &str) -> bool {
     pattern
@@ -464,7 +396,7 @@ mod tests {
             "http://127.0.0.1:18280",
             vec!["app.json", "server.bt", "main.bt", "www/**"],
         );
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"app.json".to_string()));
         assert!(bundle.file_names.contains(&"server.bt".to_string()));
@@ -487,7 +419,7 @@ mod tests {
         write_project_file(&dir, "main.bt", "fn ping(){ return 'pong'; }");
 
         let config = sample_config("static", "index.html", vec!["app.json", "main.bt"]);
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"app.json".to_string()));
         assert!(bundle.file_names.contains(&"index.html".to_string()));
@@ -512,7 +444,7 @@ mod tests {
         write_project_file(&dir, "main.bt", "");
 
         let config = sample_config("static", "index.html", vec!["app.json"]);
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"app.json".to_string()));
         assert!(bundle.file_names.contains(&"index.html".to_string()));
@@ -534,7 +466,7 @@ mod tests {
         write_project_file(&dir, "main.bt", "");
 
         let config = sample_config("static", "index.html", vec!["app.json", "assets"]);
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"assets/app.css".to_string()));
         assert!(bundle
@@ -556,7 +488,7 @@ mod tests {
 
         let mut config = sample_config("static", "index.html", vec!["app.json", "assets/**"]);
         config.exclude = vec!["assets/test/**".to_string()];
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"assets/app.css".to_string()));
         assert!(!bundle
@@ -597,7 +529,7 @@ mod tests {
 
         let mut config = sample_config("static", "index.html", vec!["app.json", "main.bt"]);
         config.app.main = AppMain::Disabled;
-        let bundle = build_bundle(&dir, &config).unwrap();
+        let bundle = crate::bundle::package::build_btr(&dir, &config).unwrap();
 
         assert!(bundle.file_names.contains(&"app.json".to_string()));
         assert!(bundle.file_names.contains(&"index.html".to_string()));

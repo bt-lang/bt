@@ -1,6 +1,6 @@
 //! Entry point for the BT desktop application tool.
 //!
-//! Distinguishes general runtime commands, external BTR files, embedded BTR/legacy bundles,
+//! Distinguishes general runtime commands, external BTR files, embedded encrypted BTRs,
 //! and development directories, then starts the appropriate application or build workflow.
 
 use crate::error::BtError;

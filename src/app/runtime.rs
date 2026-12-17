@@ -1,13 +1,11 @@
 use crate::app::config::{
-    create_default_app_json_for_index, load_app_json_from_path, load_app_json_from_str, AppJson,
-    AppMain,
+    create_default_app_json_for_index, load_app_json_from_path, AppJson, AppMain,
 };
 use crate::app::resource::ResourceSource;
 use crate::app::server::AppServerHandle;
 use crate::app::vm_bridge::AppVmHandle;
 use crate::bundle::footer::read_bundle_from_exe;
 use crate::bundle::package::BtrPackage;
-use crate::bundle::vfs::VirtualFileSystem;
 use crate::error::BtError;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -62,7 +60,7 @@ pub struct AppRuntime {
     pub app_args: Vec<String>,
     /// Parsed and validated app.json configuration.
     pub config: AppJson,
-    /// Static resource source: a development directory, BTR, legacy Bundle, or compile-time page.
+    /// Static resource source: a development directory, encrypted BTR, or compile-time page.
     pub resource: ResourceSource,
     /// Long-lived BT VM handle for frontend `window.bt.call()` requests.
     pub bt_vm: Option<AppVmHandle>,
@@ -354,21 +352,9 @@ fn load_initial_runtime(
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let (config, resource) = if BtrPackage::has_zip_header(&bytes) {
-            let package = BtrPackage::from_bytes(bytes, current_exe.clone())?;
-            (package.config().clone(), ResourceSource::Btr(package))
-        } else {
-            let vfs = VirtualFileSystem::from_bundle(&bytes)?;
-            let config = if vfs.exists("app.json") {
-                let raw = vfs.read_string("app.json")?;
-                load_app_json_from_str(&raw)?
-            } else {
-                return Err(BtError::Bundle(
-                    "Bundle is missing app.json; desktop project cannot start".to_string(),
-                ));
-            };
-            (config, ResourceSource::Bundle(vfs))
-        };
+        let package = BtrPackage::from_reader(bytes, current_exe)?;
+        let config = package.config().clone();
+        let resource = ResourceSource::Btr(package);
         let runtime = finish_runtime(resource_runtime(
             project_dir,
             config,
@@ -677,7 +663,7 @@ fn print_start_summary(runtime: &AppRuntime) {
         match runtime.source {
             AppSource::Directory => "development directory",
             AppSource::ExternalBtr => "external BTR",
-            AppSource::EmbeddedExe => "BTR/Bundle embedded in executable",
+            AppSource::EmbeddedExe => "Encrypted BTR embedded in executable",
             AppSource::EmbeddedPage => "built-in page",
         }
     );

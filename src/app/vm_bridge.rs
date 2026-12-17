@@ -94,7 +94,7 @@ struct AppVmTempDir {
 impl Drop for AppVmTempDir {
     /// Removes the temporary directory when the VM handle is dropped.
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        release_vm_root(&self.path);
     }
 }
 
@@ -141,7 +141,7 @@ pub fn start_app_vm(
 
     let mut prepared = prepare_app_vm_project(resource, project_dir)?;
     let source_path = prepared.root.join(main);
-    let source = fs::read_to_string(&source_path).map_err(BtError::Io)?;
+    let source = resource.read_string(main)?;
     let base_dir = main_base_dir(&prepared.root, main);
     let project_root = prepared.root.clone();
     let source_name = bt_path::path_text(&source_path);
@@ -203,7 +203,7 @@ impl Drop for PreparedAppVmProject {
     /// Cleans up a temporary directory not yet transferred to the VM handle if preparation fails.
     fn drop(&mut self) {
         if let Some(path) = &self.temp_dir {
-            let _ = fs::remove_dir_all(path);
+            release_vm_root(path);
         }
     }
 }
@@ -220,13 +220,37 @@ fn prepare_app_vm_project(
                 .unwrap_or_else(|_| project_dir.to_path_buf()),
             temp_dir: None,
         }),
-        ResourceSource::Bundle(_) | ResourceSource::Btr(_) => {
+        ResourceSource::Btr(package) => {
             let temp_dir = create_app_vm_temp_dir()?;
-            materialize_app_vm_resource(resource, &temp_dir)?;
-            Ok(PreparedAppVmProject {
+            let prepared = PreparedAppVmProject {
                 root: temp_dir.clone(),
                 temp_dir: Some(temp_dir),
-            })
+            };
+            // Native components and extension discovery still require physical paths.
+            // The app's scripts, HTML, JS, and other static assets stay in the archive.
+            for name in package.list() {
+                if !name.starts_with("extension/")
+                    && !name.starts_with("extensions/")
+                    && !matches!(
+                        Path::new(&name).extension().and_then(|s| s.to_str()),
+                        Some("bts" | "dll" | "so" | "dylib")
+                    )
+                {
+                    continue;
+                }
+                validate_materialized_path(&name)?;
+                let output = prepared.root.join(&name);
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(output, package.read(&name)?)?;
+            }
+            bt_path::PACKAGE_ROOTS
+                .get_or_init(Default::default)
+                .write()
+                .map_err(|_| BtError::Runtime("Desktop resource registry unavailable".into()))?
+                .insert(prepared.root.clone(), Arc::new(package.clone()));
+            Ok(prepared)
         }
         ResourceSource::Embedded(_) => Err(BtError::Config(
             "the built-in setup page does not support app.main".to_string(),
@@ -234,17 +258,14 @@ fn prepare_app_vm_project(
     }
 }
 
-/// Materializes app resources in a temporary project directory.
-fn materialize_app_vm_resource(resource: &ResourceSource, root: &Path) -> Result<(), BtError> {
-    for name in resource.list() {
-        validate_materialized_path(&name)?;
-        let output = root.join(Path::new(&name));
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent)?;
+/// Release the package view and any native files even after a failed VM startup.
+fn release_vm_root(root: &Path) {
+    if let Some(registry) = bt_path::PACKAGE_ROOTS.get() {
+        if let Ok(mut roots) = registry.write() {
+            roots.remove(root);
         }
-        fs::write(output, resource.read(&name)?)?;
     }
-    Ok(())
+    let _ = fs::remove_dir_all(root);
 }
 
 /// Creates a dedicated temporary project directory for the App VM.
@@ -442,6 +463,46 @@ fn bt_value_to_json_value(value: &Value) -> Result<JsonValue, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source includes and frontend resources stay inside the package while a VM is alive.
+    #[test]
+    fn encrypted_vm_reads_includes_and_resources_without_extracting_them() {
+        use crate::bundle::package::{build_btr, write_portable, BtrPackage};
+        let root = std::env::temp_dir().join(format!("bt-vm-btr-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let json = r#"{"app":{"name":"Protected","entry":"index.html","main":"main.bt"},"resources":["helper.bt"]}"#;
+        fs::write(root.join("app.json"), json).unwrap();
+        fs::write(root.join("index.html"), "in-memory").unwrap();
+        fs::write(
+            root.join("main.bt"),
+            "include_once 'helper.bt'\nfn probe() { helper() }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("helper.bt"),
+            "fn helper() { fs('@/index.html').read() }",
+        )
+        .unwrap();
+        let config = crate::app::config::load_app_json_from_str(json).unwrap();
+        let mut built = build_btr(&root, &config).unwrap();
+        let path = root.join("probe.btr");
+        write_portable(&path, &mut built.bytes).unwrap();
+        let source = ResourceSource::Btr(BtrPackage::open(&path).unwrap());
+        let vm = start_app_vm(&source, &root, Some("main.bt"))
+            .unwrap()
+            .unwrap();
+        let dir = vm.temp_dir.as_ref().unwrap().path.clone();
+        assert_eq!(
+            vm.call("probe".into(), serde_json::json!([])).unwrap(),
+            serde_json::json!("in-memory")
+        );
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        drop(vm);
+        assert!(!dir.exists());
+        assert!(bt_path::package_entry(&dir.join("helper.bt")).is_none());
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+    }
     use serde_json::json;
 
     /// The JSON array from `window.bt.call(name, ...args)` is expanded into positional BT arguments.

@@ -52,20 +52,39 @@ impl BtFs {
 
     /// Dispatches a file-system method.
     pub fn call_method(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
+        #[cfg(feature = "desktop")]
+        if matches!(
+            method,
+            "read" | "lines" | "binary" | "size" | "is_file" | "is_exists" | "real_path"
+        ) {
+            if let Some(read) = bt_path::package_entry(&self.path) {
+                // A data file deliberately written by the application takes precedence.
+                if !self.path.exists() {
+                    return match method {
+                        "is_file" | "is_exists" => Ok(Value::Bool(true)),
+                        "real_path" => Ok(Value::Str(self.path_text())),
+                        "size" => Ok(Value::Int(read()?.len() as i64)),
+                        "binary" => Ok(Self::binary_value(read()?)),
+                        _ => {
+                            let text = String::from_utf8(read()?).map_err(|e| e.to_string())?;
+                            Ok(if method == "lines" {
+                                Self::line_values(&text)
+                            } else {
+                                Value::Str(text)
+                            })
+                        }
+                    };
+                }
+            }
+        }
         match method {
             "path" | "to_string" => Ok(Value::Str(self.path_text())),
             "read" => fs::read_to_string(&self.path)
                 .map(Value::Str)
                 .map_err(|err| format!("Failed to read file `{}`: {}", self.path_text(), err)),
-            "binary" => fs::read(&self.path)
-                .map(|bytes| {
-                    Value::Array(Rc::new(RefCell::new(
-                        bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
-                    )))
-                })
-                .map_err(|err| {
-                    format!("Failed to read binary file `{}`: {}", self.path_text(), err)
-                }),
+            "binary" => fs::read(&self.path).map(Self::binary_value).map_err(|err| {
+                format!("Failed to read binary file `{}`: {}", self.path_text(), err)
+            }),
             "lines" => {
                 let text = fs::read_to_string(&self.path).map_err(|err| {
                     format!(
@@ -74,11 +93,7 @@ impl BtFs {
                         err
                     )
                 })?;
-                Ok(Value::Array(Rc::new(RefCell::new(
-                    text.lines()
-                        .map(|line| Value::Str(line.to_string()))
-                        .collect(),
-                ))))
+                Ok(Self::line_values(&text))
             }
             "write" => {
                 let bytes = Self::arg_bytes(&args, 0);
@@ -158,6 +173,22 @@ impl BtFs {
             "extension" => Ok(Value::Str(self.file_part(|path| path.extension()))),
             _ => Err(format!("fs has no method `{}`", method)),
         }
+    }
+
+    /// Return the same byte array representation for disk and package reads.
+    fn binary_value(bytes: Vec<u8>) -> Value {
+        Value::Array(Rc::new(RefCell::new(
+            bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+        )))
+    }
+
+    /// Split text according to the same line rules for all resource sources.
+    fn line_values(text: &str) -> Value {
+        Value::Array(Rc::new(RefCell::new(
+            text.lines()
+                .map(|line| Value::Str(line.to_string()))
+                .collect(),
+        )))
     }
 
     /// Writes a file in append mode.

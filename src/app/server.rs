@@ -126,7 +126,7 @@ fn prepare_server_project(runtime: &AppRuntime) -> Result<PreparedServerProject,
             root: project_dir.clone(),
             temp_dir: None,
         }),
-        ResourceSource::Bundle(_) | ResourceSource::Btr(_) => {
+        ResourceSource::Btr(_) => {
             let temp_dir = create_server_temp_dir(&runtime.config.app.name)?;
             materialize_resource_source(&runtime.resource, &temp_dir)?;
             Ok(PreparedServerProject {

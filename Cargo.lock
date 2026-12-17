@@ -513,6 +513,7 @@ dependencies = [
  "rand 0.10.2",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "salvo-serve-static",
  "salvo-session",

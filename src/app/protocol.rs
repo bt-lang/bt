@@ -53,6 +53,10 @@ fn build_response(
         ));
     }
 
+    if is_private_resource(runtime, &path) {
+        return Err(error_response(StatusCode::NOT_FOUND, "Resource not found"));
+    }
+
     match runtime.resource.read(&path) {
         Ok(bytes) => Ok(resource_response(&path, bytes)),
         Err(err) => {
@@ -72,12 +76,30 @@ fn build_response(
     }
 }
 
+/// Keep backend scripts out of packaged WebView responses, including SPA fallback requests.
+fn is_private_resource(runtime: &AppRuntime, path: &str) -> bool {
+    matches!(
+        &runtime.resource,
+        crate::app::resource::ResourceSource::Btr(_)
+    ) && is_backend_path(path, &runtime.config.app.main)
+}
+
+/// Filter decoded request paths before accessing the encrypted archive.
+fn is_backend_path(path: &str, main: &crate::app::config::AppMain) -> bool {
+    path == crate::bundle::package::BTR_MANIFEST_PATH
+        || matches!(main,crate::app::config::AppMain::File(entry) if entry==path)
+        || Path::new(path)
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bt") || ext.eq_ignore_ascii_case("bts"))
+}
+
 /// Builds a standard resource response.
 fn resource_response(path: &str, bytes: Vec<u8>) -> Response<Vec<u8>> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type(path))
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(bytes)
         .unwrap_or_else(|_| {
             error_response(
@@ -110,7 +132,7 @@ fn static_spa_fallback_entry(runtime: &AppRuntime, path: &str) -> Option<String>
         return None;
     }
     let entry = runtime.config.app.entry.trim_start_matches('/');
-    if entry.is_empty() || path == entry {
+    if entry.is_empty() || path == entry || is_private_resource(runtime, entry) {
         None
     } else {
         Some(entry.to_string())
@@ -263,6 +285,23 @@ mod tests {
     use crate::app::resource::ResourceSource;
     use crate::app::runtime::AppRuntime;
     use std::path::PathBuf;
+
+    /// Packaged backends have no WebView URL even with a custom main or encoded extension.
+    #[test]
+    fn backend_resources_are_private() {
+        let main = crate::app::config::AppMain::File("custom.entry".into());
+        for url in [
+            "bt://app/main%2Ebt",
+            "bt://app/backend/lib.BT",
+            "bt://app/a.bts",
+            "bt://app/custom.entry",
+            "bt://app/btr.json",
+        ] {
+            let path = resource_path_from_uri(&url.parse().unwrap()).unwrap();
+            assert!(is_backend_path(&path, &main));
+        }
+        assert!(!is_backend_path("app.js", &main));
+    }
 
     /// The protocol accepts the root path so the runtime can map it to the static entry.
     #[test]

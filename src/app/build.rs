@@ -1,7 +1,6 @@
 use crate::app::config::{create_default_app_json_for_index, load_app_json_from_path, AppJson};
 use crate::bundle::footer::{inject_bundle, read_bundle_from_exe};
-use crate::bundle::package::{build_btr, BtrPackage, BTR_EXTENSION};
-use crate::bundle::vfs::VirtualFileSystem;
+use crate::bundle::package::{build_btr, write_portable, BtrPackage, BTR_EXTENSION};
 use crate::error::BtError;
 use std::env;
 use std::fs;
@@ -18,7 +17,7 @@ pub fn build_project() -> Result<(), BtError> {
     let icon_path = crate::app::icon::build_icon_path(&project_dir, &config)?;
     let association_icon_paths =
         crate::app::icon::build_file_association_icon_paths(&project_dir, &config)?;
-    let built = build_btr(&project_dir, &config)?;
+    let mut built = build_btr(&project_dir, &config)?;
 
     let dist_dir = project_dir.join("dist");
     fs::create_dir_all(&dist_dir)?;
@@ -35,7 +34,7 @@ pub fn build_project() -> Result<(), BtError> {
         &config,
         icon_path.as_deref(),
         &association_icon_paths,
-        &built.bytes,
+        &mut built.bytes,
         built.file_names.len(),
     ) {
         Ok(file_count) => file_count,
@@ -141,7 +140,7 @@ fn build_output_exe(
     config: &AppJson,
     icon_path: Option<&Path>,
     association_icon_paths: &[(u16, PathBuf)],
-    btr: &[u8],
+    btr: &mut [u8],
     expected_file_count: usize,
 ) -> Result<usize, BtError> {
     fs::copy(runtime_exe, output)?;
@@ -149,11 +148,8 @@ fn build_output_exe(
         set_windows_gui_subsystem(output)?;
     }
     apply_windows_exe_resources(output, config, icon_path, association_icon_paths)?;
-    inject_bundle(output, btr)?;
-
-    let bytes = read_bundle_from_exe(output)?
-        .ok_or_else(|| BtError::Bundle("Failed to read BTR after injection".to_string()))?;
-    let package = BtrPackage::from_bytes(bytes, output.to_path_buf())?;
+    let reader = inject_bundle(output, btr)?;
+    let package = BtrPackage::from_reader(reader, output.to_path_buf())?;
     let file_count = package.list().len();
     if file_count != expected_file_count {
         return Err(BtError::Bundle(format!(
@@ -169,7 +165,7 @@ pub fn pack_project() -> Result<(), BtError> {
     let project_dir = env::current_dir()?;
     let config = load_build_config(&project_dir)?;
     validate_output_name(&config.app.name)?;
-    let built = build_btr(&project_dir, &config)?;
+    let mut built = build_btr(&project_dir, &config)?;
     let dist_dir = project_dir.join("dist");
     fs::create_dir_all(&dist_dir)?;
     let output = dist_dir.join(format!("{}.{}", config.app.name, BTR_EXTENSION));
@@ -178,14 +174,18 @@ pub fn pack_project() -> Result<(), BtError> {
 
     cleanup_build_file(&temp_output, "Failed to remove stale BTR temporary file")?;
     cleanup_build_file(&backup_output, "Failed to remove stale BTR backup file")?;
-    fs::write(&temp_output, &built.bytes)?;
-    let verified = BtrPackage::open(&temp_output)?;
+    let verified = write_portable(&temp_output, &mut built.bytes)
+        .and_then(|()| BtrPackage::open(&temp_output))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp_output);
+        })?;
     if verified.list().len() != built.file_names.len() {
         let _ = fs::remove_file(&temp_output);
         return Err(BtError::Bundle(
             "BTR build verification file count mismatch".to_string(),
         ));
     }
+    drop(verified);
     if let Err(err) = replace_build_output(&temp_output, &output, &backup_output) {
         let _ = fs::remove_file(&temp_output);
         return Err(err);
@@ -399,16 +399,9 @@ pub fn bundle_check() -> Result<(), BtError> {
 
     println!("Bundle detected");
     println!("Files:");
-    if BtrPackage::has_zip_header(&bytes) {
-        let package = BtrPackage::from_bytes(bytes, current_exe)?;
-        for name in package.list() {
-            println!("- {}", name);
-        }
-    } else {
-        let vfs = VirtualFileSystem::from_bundle(&bytes)?;
-        for name in vfs.list() {
-            println!("- {}", name);
-        }
+    let package = BtrPackage::from_reader(bytes, current_exe)?;
+    for name in package.list() {
+        println!("- {}", name);
     }
     Ok(())
 }

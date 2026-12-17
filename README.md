@@ -103,6 +103,8 @@ Inside a desktop project containing `app.json`, use the built runtime to create 
 path/to/bt-app build
 ```
 
+`bt-app build` and `bt-app pack` now encrypt compressed resources in BTR v2 by default, without an app.json switch. Rebuild older packages from source and open standalone v2 files with a matching runtime. Existing self-contained executables keep their own runtime. Running a development directory or its `index.html` still uses ordinary source files. Packaged desktop scripts and includes can run in memory, while native components and local server mode may require temporary files. Offline protection does not provide publisher authentication or a safe place for credentials.
+
 ## Examples
 
 The catalog below covers every top-level entry in [`examples/`](examples/). Some entries are user-facing tutorials, while others are focused regression, stress, or acceptance fixtures.

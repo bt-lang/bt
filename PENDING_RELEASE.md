@@ -7,6 +7,8 @@ official website update page, then restore this file to this empty template.
 
 ## English
 
+- 2026-12-17: `bt-app build` and `bt-app pack` now encrypt compressed resources in BTR v2 by default, without an app.json switch. Rebuild older packages from source and open standalone v2 files with a matching runtime. Existing self-contained executables keep their own runtime. Running a development directory or its `index.html` still uses ordinary source files. Packaged desktop scripts and includes can run in memory, while native components and local server mode may require temporary files. Packaged WebViews can no longer request backend scripts through the resource protocol. Offline protection does not provide publisher authentication or a safe place for credentials.
+
 - 2026-11-05: Reuse temporary register slots across expressions and release values after their last use to reduce memory held by long-running frames. Store local variables and parameters directly in function frames until a closure captures them. Loop jumps that stay inside a `try` block now preserve its `catch` handler. Keep the handle returned by `process(...).child()` while its managed child needs to run, since discarding the last handle can now terminate the child before the frame exits.
 
 - 2026-10-09: Reuse cleared VM register buffers within a per-VM limit of 1 MiB and 32 idle frames, and remove an extra argument-value copy when calling BT functions. Reclaim stale class and instance bytecode-owner records during object creation and after outermost execution, reducing retained memory in resident applications while preserving live method owners, closures, return values, and error locations. No syntax or API migration is required.
@@ -65,6 +67,8 @@ official website update page, then restore this file to this empty template.
   preserving the distinction from explicit `null`.
 
 ## 简体中文
+
+- 2026-12-17：`bt-app build` 和 `bt-app pack` 默认将压缩资源加密为 BTR v2，无需在 app.json 中配置开关。旧包需从源码重新打包，独立的 v2 文件需使用配套运行时打开。已有独立可执行文件继续使用自带的运行时。直接运行开发目录或其中的 `index.html` 仍读取普通源码文件。打包后的桌面脚本和包含文件可在内存中执行，原生组件和本地服务模式可能需要临时文件。打包后的 WebView 无法再使用资源协议请求后端脚本。离线加密无法验证发布者身份，包内不应存放私密凭据。
 
 - 2026-11-05：在表达式之间复用临时寄存器，并在值最后一次使用后释放它们，减少长时间运行的执行帧占用的内存。局部变量和参数直接存放在函数帧中，直到被闭包捕获。循环跳转若仍处于同一 `try` 块中，会保留其 `catch` 处理器。托管子进程仍需运行时，请保留 `process(...).child()` 返回的句柄，因为丢弃最后一个句柄现在可能在执行帧退出前终止子进程。
 

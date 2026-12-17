@@ -647,6 +647,24 @@ struct VmCacheMetrics {
 /// path avoids rebuilding the AST and chunk per request. Template files remain restricted to callers
 /// that set `allow_template`.
 pub fn compile_cached_file(path: &Path, allow_template: bool) -> Result<Rc<Chunk>, String> {
+    #[cfg(feature = "desktop")]
+    if let Some(read) = bt_path::package_entry(path) {
+        // Each mounted archive gets a unique root. Immutable entries can reuse the
+        // bounded bytecode cache without stat, fingerprint or repeated decryption.
+        let key = CompiledFileCacheKey {
+            path: path.to_path_buf(),
+            allow_template,
+        };
+        if let Some(hit) = cached_compiled_chunk(&key, None, None, 0) {
+            return Ok(hit);
+        }
+        let source = String::from_utf8(read()?).map_err(|err| err.to_string())?;
+        let (chunk, mode, fingerprint) = compile_source_chunk(path, allow_template, source)?;
+        let chunk = Rc::new(chunk);
+        let bytes = compiled_file_entry_bytes(&key, &chunk);
+        store_compiled_chunk(key, None, 0, mode, fingerprint, bytes, chunk.clone());
+        return Ok(chunk);
+    }
     let cache_path = compiled_file_cache_path(path);
     let cache_key = CompiledFileCacheKey {
         path: cache_path.clone(),
@@ -662,7 +680,7 @@ pub fn compile_cached_file(path: &Path, allow_template: bool) -> Result<Rc<Chunk
     let modified = metadata.modified().ok();
     let len = metadata.len();
 
-    if let Some(chunk) = cached_compiled_chunk(&cache_key, &cache_path, modified, len) {
+    if let Some(chunk) = cached_compiled_chunk(&cache_key, Some(&cache_path), modified, len) {
         return Ok(chunk);
     }
 
@@ -690,6 +708,15 @@ fn compile_file_to_chunk(
 ) -> Result<(Chunk, SourceMode, u64), String> {
     let source = fs::read_to_string(&cache_key)
         .map_err(|err| format!("failed to read `{}`: {}", path.display(), err))?;
+    compile_source_chunk(path, allow_template, source)
+}
+
+/// Compile either a filesystem source or an authenticated in-memory desktop resource.
+fn compile_source_chunk(
+    path: &Path,
+    allow_template: bool,
+    source: String,
+) -> Result<(Chunk, SourceMode, u64), String> {
     let source_fingerprint = source_fingerprint(&source);
     let display_path = bt_path::path_text(&bt_path::normalize_path(path));
     let document = analyze_source(&display_path, &source)?;
@@ -728,7 +755,7 @@ fn compiled_file_cache_path(path: &Path) -> PathBuf {
 /// Reads still valid bytecode from the thread local cache.
 fn cached_compiled_chunk(
     cache_key: &CompiledFileCacheKey,
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     modified: Option<SystemTime>,
     len: u64,
 ) -> Option<Rc<Chunk>> {
@@ -746,7 +773,9 @@ fn cached_compiled_chunk(
             });
             return None;
         }
-        if compiled_file_needs_fingerprint_check(modified) {
+        if let Some(cache_path) =
+            cache_path.filter(|_| compiled_file_needs_fingerprint_check(modified))
+        {
             update_cache_metrics(|metrics| metrics.compiled_file_fingerprint_checks += 1);
             if !compiled_file_source_still_valid(cache_path, cached) {
                 cache.shift_remove(cache_key);
@@ -7687,12 +7716,20 @@ impl Vm {
             })?;
         let resolved = self.resolve_path(&path);
         if once {
-            let once_key = fs::canonicalize(&resolved).map_err(|err| {
-                self.error(
-                    ip,
-                    format!("Failed to resolve include_once file `{}`: {}", path, err),
-                )
-            })?;
+            let once_key = fs::canonicalize(&resolved)
+                .or_else(|err| {
+                    #[cfg(feature = "desktop")]
+                    if bt_path::package_entry(&resolved).is_some() {
+                        return Ok(resolved.clone());
+                    }
+                    Err(err)
+                })
+                .map_err(|err| {
+                    self.error(
+                        ip,
+                        format!("Failed to resolve include_once file `{}`: {}", path, err),
+                    )
+                })?;
             if !self.include_once_files.borrow_mut().insert(once_key) {
                 return Ok(Value::Empty);
             }

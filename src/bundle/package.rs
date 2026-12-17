@@ -1,17 +1,18 @@
 //! Building, reading, and security validation for `.btr` desktop application packages.
 //!
-//! BTR uses ZIP as its outer container, with a runtime-generated `btr.json` and the project's
+//! BTR v2 wraps a compressed ZIP in authenticated blocks, with a runtime-generated `btr.json` and the project's
 //! `app.json` at the root. Reading first scans every entry and limits the file count, individual file
 //! size, and total expanded size. The protocol layer may then decompress resources on demand,
 //! preventing uncontrolled allocation and path traversal.
 
 use crate::app::config::{load_app_json_from_str, AppJson};
 use crate::bundle::builder::collect_resource_files;
+use crate::bundle::reader::{seal, ArchiveReader};
 use crate::error::BtError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zip::write::SimpleFileOptions;
@@ -22,7 +23,7 @@ pub const BTR_EXTENSION: &str = "btr";
 /// Path of the BTR container descriptor.
 pub const BTR_MANIFEST_PATH: &str = "btr.json";
 /// Currently supported BTR format version.
-pub const BTR_FORMAT_VERSION: u32 = 1;
+pub const BTR_FORMAT_VERSION: u32 = 2;
 /// Maximum compressed size of a BTR file in bytes.
 pub const MAX_BTR_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum number of file entries in a BTR.
@@ -116,39 +117,11 @@ struct BtrPackageInner {
     /// Index from safely normalized paths to original ZIP entry names.
     entries: BTreeMap<String, String>,
     /// Serializes access while reusing the ZIP central directory and compressed bytes to avoid reparsing each request.
-    archive: Mutex<ZipArchive<BtrArchiveReader>>,
+    archive: Mutex<ZipArchive<ArchiveReader>>,
     /// Compressed package size in bytes.
     package_bytes: u64,
     /// Total expanded size of all entries in bytes.
     uncompressed_bytes: u64,
-}
-
-/// Seekable ZIP source: external BTRs reuse a file handle; executable trailers use shared memory.
-enum BtrArchiveReader {
-    /// Standalone `.btr` file that is not fully preloaded into memory.
-    File(File),
-    /// BTR bytes read from an executable trailer.
-    Memory(Cursor<Arc<[u8]>>),
-}
-
-impl Read for BtrArchiveReader {
-    /// Forwards a read request to the current source.
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::File(file) => file.read(buffer),
-            Self::Memory(cursor) => cursor.read(buffer),
-        }
-    }
-}
-
-impl Seek for BtrArchiveReader {
-    /// Forwards a seek request to the current source.
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::File(file) => file.seek(position),
-            Self::Memory(cursor) => cursor.seek(position),
-        }
-    }
 }
 
 impl std::fmt::Debug for BtrPackage {
@@ -165,52 +138,39 @@ impl std::fmt::Debug for BtrPackage {
     }
 }
 
+impl crate::path::PackageSource for BtrPackage {
+    /// Keep the internal manifest private to the loader.
+    fn contains(&self, name: &str) -> bool {
+        name != BTR_MANIFEST_PATH && self.exists(name)
+    }
+    /// Read from the verified resource index.
+    fn read_file(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.read(name).map_err(|error| error.to_string())
+    }
+}
+
 impl BtrPackage {
     /// Reads and validates a `.btr` file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BtError> {
         let path = path.as_ref();
         validate_btr_file_path(path)?;
-        let metadata = fs::metadata(path)?;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(BtError::Bundle(format!(
                 "BTR path is not a regular file: {}",
                 path.display()
             )));
         }
-        if metadata.len() > MAX_BTR_FILE_BYTES {
-            return Err(BtError::Bundle(format!(
-                "BTR file size exceeds {} bytes: {}",
-                MAX_BTR_FILE_BYTES,
-                path.display()
-            )));
-        }
-        let file = File::open(path)?;
-        let archive = ZipArchive::new(BtrArchiveReader::File(file))
-            .map_err(|err| BtError::Bundle(format!("Failed to read BTR ZIP: {}", err)))?;
-        Self::from_archive(archive, path.to_path_buf(), metadata.len())
+        let reader = ArchiveReader::open(file, metadata.len(), None)?;
+        Self::from_reader(reader, path.to_path_buf())
     }
 
-    /// Reads and validates BTR bytes from an executable trailer or test buffer.
-    pub fn from_bytes(bytes: Vec<u8>, path: PathBuf) -> Result<Self, BtError> {
-        if bytes.len() as u64 > MAX_BTR_FILE_BYTES {
-            return Err(BtError::Bundle(format!(
-                "BTR file size exceeds {} bytes",
-                MAX_BTR_FILE_BYTES
-            )));
-        }
-        let package_bytes = bytes.len() as u64;
-        let shared: Arc<[u8]> = Arc::from(bytes);
-        let archive = ZipArchive::new(BtrArchiveReader::Memory(Cursor::new(shared)))
-            .map_err(|err| BtError::Bundle(format!("Failed to read BTR ZIP: {}", err)))?;
-        Self::from_archive(archive, path, package_bytes)
-    }
-
-    /// Performs entry, descriptor, and app.json validation shared by both read sources.
-    fn from_archive(
-        mut archive: ZipArchive<BtrArchiveReader>,
-        path: PathBuf,
-        package_bytes: u64,
-    ) -> Result<Self, BtError> {
+    /// Validate paths and metadata without retaining a plaintext copy of the package.
+    pub(crate) fn from_reader(reader: ArchiveReader, path: PathBuf) -> Result<Self, BtError> {
+        let package_bytes = reader.compressed_len();
+        let mut archive = ZipArchive::new(reader)
+            .map_err(|err| BtError::Bundle(format!("Failed to read encrypted BTR: {}", err)))?;
         let (entries, uncompressed_bytes) = scan_entries(&mut archive)?;
 
         let manifest_raw = read_indexed_string(
@@ -238,11 +198,6 @@ impl BtrPackage {
                 uncompressed_bytes,
             }),
         })
-    }
-
-    /// Returns whether a byte stream has a standard ZIP/BTR local file header.
-    pub fn has_zip_header(bytes: &[u8]) -> bool {
-        bytes.starts_with(b"PK\x03\x04")
     }
 
     /// Returns the validated app.json configuration.
@@ -332,6 +287,14 @@ impl BtrPackage {
     }
 }
 
+/// Write a portable BTR v2 file without leaving an intermediate ZIP on disk.
+pub fn write_portable(path: &Path, bytes: &mut [u8]) -> Result<(), BtError> {
+    let mut output = File::create_new(path)?;
+    seal(&mut output, bytes, None)?;
+    output.flush()?;
+    Ok(())
+}
+
 /// Builds BTR ZIP bytes from the resource rules in app.json.
 pub fn build_btr(project_dir: &Path, config: &AppJson) -> Result<BuiltBtr, BtError> {
     let files = collect_resource_files(project_dir, config)?;
@@ -417,7 +380,7 @@ fn validate_btr_file_path(path: &Path) -> Result<(), BtError> {
 
 /// Scans ZIP entries and builds a safe path index.
 fn scan_entries(
-    archive: &mut ZipArchive<BtrArchiveReader>,
+    archive: &mut ZipArchive<ArchiveReader>,
 ) -> Result<(BTreeMap<String, String>, u64), BtError> {
     if archive.len() > MAX_BTR_ENTRIES {
         return Err(BtError::Bundle(format!(
@@ -515,7 +478,7 @@ fn scan_entries(
 
 /// Reads a bounded UTF-8 descriptor from the entry index.
 fn read_indexed_string(
-    archive: &mut ZipArchive<BtrArchiveReader>,
+    archive: &mut ZipArchive<ArchiveReader>,
     entries: &BTreeMap<String, String>,
     path: &str,
     max_bytes: u64,
@@ -688,19 +651,33 @@ mod tests {
         let config =
             load_app_json_from_str(&fs::read_to_string(dir.join("app.json")).unwrap()).unwrap();
 
-        let built = build_btr(&dir, &config).unwrap();
-        let memory_package =
-            BtrPackage::from_bytes(built.bytes.clone(), dir.join("memory.btr")).unwrap();
-        assert_eq!(memory_package.config().app.name, "BtrDemo");
+        let mut built = build_btr(&dir, &config).unwrap();
         let package_path = dir.join("BtrDemo.btr");
-        fs::write(&package_path, built.bytes).unwrap();
+        fs::write(&package_path, &built.bytes).unwrap();
+        assert!(BtrPackage::open(&package_path).is_err());
+        fs::remove_file(&package_path).unwrap();
+        write_portable(&package_path, &mut built.bytes).unwrap();
+        let raw = fs::read(&package_path).unwrap();
+        assert!(!raw.starts_with(b"PK"));
+        assert!(!raw.windows(10).any(|bytes| bytes == b"index.html"));
         let package = BtrPackage::open(&package_path).unwrap();
 
         assert_eq!(package.manifest().format_version, BTR_FORMAT_VERSION);
         assert_eq!(package.config().app.name, "BtrDemo");
         assert_eq!(package.read("index.html").unwrap(), b"<h1>BTR</h1>");
         assert!(!package.list().contains(&BTR_MANIFEST_PATH.to_string()));
+        drop(package);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Wrap adversarial ZIP fixtures in valid encryption so entry validation is also exercised.
+    fn invalid_archive(mut bytes: Vec<u8>) -> BtError {
+        let dir = fresh_temp_dir("invalid");
+        let path = dir.join("invalid.btr");
+        write_portable(&path, &mut bytes).unwrap();
+        let err = BtrPackage::open(&path).unwrap_err();
+        fs::remove_dir_all(dir).unwrap();
+        err
     }
 
     /// BTR path-traversal entries are rejected while reading.
@@ -713,7 +690,7 @@ mod tests {
         writer.write_all(b"bad").unwrap();
         let bytes = writer.finish().unwrap().into_inner();
 
-        let error = BtrPackage::from_bytes(bytes, PathBuf::from("bad.btr")).unwrap_err();
+        let error = invalid_archive(bytes);
 
         assert!(error.to_string().contains("unsafe resource paths"));
     }
@@ -730,7 +707,7 @@ mod tests {
         writer.write_all(b"child").unwrap();
         let bytes = writer.finish().unwrap().into_inner();
 
-        let error = BtrPackage::from_bytes(bytes, PathBuf::from("bad.btr")).unwrap_err();
+        let error = invalid_archive(bytes);
 
         assert!(error
             .to_string()

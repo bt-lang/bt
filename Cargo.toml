@@ -30,6 +30,7 @@ extensions = ["dep:wasmparser", "dep:wasmtime", "dep:wasmtime-wasi", "dep:bt-ext
 ffi = ["dep:libffi", "dep:libloading"]
 quic = ["salvo/quinn"]
 desktop = [
+    "dep:ring",
     "dep:tauri",
     "dep:notify",
     "dep:xcap",
@@ -110,6 +111,7 @@ console = "0.16.3"
 rand = "0.10.1"
 md5 = "0.8.0"
 sha2 = "0.10"
+ring = { version = "0.17.14", optional = true }
 hmac = "0.12"
 uuid = { version = "1.11", features = ["v4"] }
 base64 = "0.22"

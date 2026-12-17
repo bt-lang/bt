@@ -5,6 +5,38 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// A desktop package serves immutable resources without linking the CLI to the desktop runtime.
+#[cfg(feature = "desktop")]
+pub(crate) trait PackageSource: Send + Sync {
+    /// Check the authenticated index without decompressing a resource.
+    fn contains(&self, name: &str) -> bool;
+    /// Decrypt and decompress a single resource.
+    fn read_file(&self, name: &str) -> Result<Vec<u8>, String>;
+}
+
+/// Handle to a read-only package shared by all workers of a single application.
+#[cfg(feature = "desktop")]
+type PackageLookup = std::sync::Arc<dyn PackageSource>;
+
+/// Live package roots are owned by the corresponding desktop VM handles, including background tasks.
+#[cfg(feature = "desktop")]
+pub(crate) static PACKAGE_ROOTS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<PathBuf, PackageLookup>>,
+> = std::sync::OnceLock::new();
+
+/// Resolve immutable package entries without holding the registry lock across I/O.
+#[cfg(feature = "desktop")]
+pub(crate) fn package_entry(path: &Path) -> Option<impl FnOnce() -> Result<Vec<u8>, String>> {
+    let roots = PACKAGE_ROOTS.get()?.read().ok()?;
+    let (read, relative) = roots.iter().find_map(|(root, lookup)| {
+        let relative = path.strip_prefix(root).ok()?;
+        Some((lookup.clone(), relative))
+    })?;
+    drop(roots);
+    let name = path_text(relative);
+    read.contains(&name).then(|| move || read.read_file(&name))
+}
+
 /// Returns whether script text represents an absolute path.
 ///
 /// `Path::is_absolute()` follows the host platform, so Windows drive-letter and UNC
