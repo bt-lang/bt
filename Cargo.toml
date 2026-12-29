@@ -55,6 +55,11 @@ name = "bt-app"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+# Cargo selects the same target-side dependencies as the CLI for this test.
+[[example]]
+name = "verify-user-install-windows"
+path = "tools/quality/install-harness.rs"
+
 # Used primarily to add Windows executable resources (metadata and icons).
 [build-dependencies]
 winresource = "0.1"

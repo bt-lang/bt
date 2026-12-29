@@ -12,6 +12,7 @@ on:
       - "src/main.rs"
       - "tests/install_cli.rs"
       - "tools/quality/verify-user-install-windows.*"
+      - "tools/quality/install-harness.rs"
       - "Cargo.toml"
       - "Cargo.lock"
       - "build.rs"

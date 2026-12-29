@@ -1,9 +1,7 @@
 //! Isolated Windows installer acceptance harness; never changes the real user PATH or associations.
 //!
-//! Compile with the repository's semver, uuid, and windows-sys dependencies and
-//! CARGO_PKG_VERSION set to the root package version. Run the resulting executable
-//! as a separate process. Its predefined registry handles are redirected only
-//! inside this process, and all files reside in its unique temporary directory.
+//! Cargo builds this module in a separate example executable. Its registry
+//! redirection is process-local and its files use a unique temporary directory.
 
 #[path = "../../src/install.rs"]
 mod install;
@@ -70,7 +68,7 @@ impl Drop for Sandbox {
 }
 
 /// Supply deterministic probe versions, otherwise execute the isolated acceptance checks.
-fn main() {
+pub(super) fn run() {
     if std::env::args().nth(1).as_deref() == Some("--hold") {
         std::thread::sleep(std::time::Duration::from_secs(60));
         return;
