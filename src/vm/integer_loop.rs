@@ -25,6 +25,8 @@ enum Input<'a> {
     Number(usize),
     /// Original array storage, never copied or written by this loop.
     Array(&'a RefCell<Vec<Value>>),
+    /// Object identity is shared across names, including aliases.
+    Object(&'a crate::value::BtObject),
     /// Original immutable string, valid until the writeback phase.
     Text(&'a str),
     /// A bound string method, consumed only by a one-index call.
@@ -47,8 +49,10 @@ impl Input<'_> {
 enum Operation<'a> {
     /// Read an integer field, verifying the cached position against each key.
     Field(usize, &'a str, usize),
-    /// Skip the remainder of this iteration if the final top-level condition fails.
-    Guard(usize, usize, fn(i64, i64) -> bool),
+    /// Skip a conditional block, then resume any unconditional suffix.
+    Guard(usize, usize, fn(i64, i64) -> bool, usize),
+    /// Execute a local-only function with the current numeric arguments.
+    Invoke(usize, &'a FunctionChunk, Box<[usize]>),
     /// Compute a checked sum.
     Add(usize, usize, usize),
     /// Compute a checked difference.
@@ -77,6 +81,19 @@ struct Binding<'a> {
     written: bool,
 }
 
+/// One existing integer property. An alias uses the same slot, and writes
+/// become visible outside this plan only after all iterations succeed.
+struct FieldSlot<'a> {
+    /// The receiver identity, independent of the variable used to access it.
+    receiver: &'a crate::value::BtObject,
+    /// Key borrowed from immutable bytecode.
+    key: &'a str,
+    /// Numeric storage used throughout the loop.
+    slot: usize,
+    /// A read-only property never needs to expand its compact representation.
+    written: bool,
+}
+
 /// Transient state bounded by the size of one short loop, with no cross-call cache.
 struct Plan<'a> {
     /// Caller state is borrowed immutably until every operation has succeeded.
@@ -91,6 +108,8 @@ struct Plan<'a> {
     bindings: Vec<Binding<'a>>,
     /// A non-integer result (final row or accumulated string) for writeback.
     result: Option<(SymbolId, Value)>,
+    /// At most one slot per distinct property in the bounded loop body.
+    fields: Vec<FieldSlot<'a>>,
     /// Arithmetic and array reads in source order.
     ops: Vec<Operation<'a>>,
 }
@@ -105,6 +124,7 @@ impl<'a> Plan<'a> {
             result: None,
             slots: Vec::new(),
             bindings: Vec::new(),
+            fields: Vec::new(),
             ops: Vec::new(),
         }
     }
@@ -157,6 +177,7 @@ impl<'a> Plan<'a> {
             None | Some(Value::Empty) if initialize => Input::Number(self.slot(0)),
             Some(Value::Str(text)) if !write => Input::Text(text),
             Some(Value::Array(items)) if !write => Input::Array(items),
+            Some(Value::Object(obj)) if !write => Input::Object(obj),
             Some(Value::Function(id)) if !write => {
                 let owner = if local.is_none() {
                     self.vm.global_function_chunks.get(name)
@@ -181,6 +202,40 @@ impl<'a> Plan<'a> {
             written: write,
         });
         Some(input)
+    }
+
+    /// Resolve an integer field once. Reject writes during array traversal
+    /// because the current row may alias an earlier receiver.
+    fn field(
+        &mut self,
+        receiver: &'a crate::value::BtObject,
+        key: &'a str,
+        write: bool,
+    ) -> Option<usize> {
+        if write
+            && self
+                .bindings
+                .iter()
+                .any(|binding| matches!(binding.input, Input::Row))
+        {
+            return None;
+        }
+        if let Some(field) = self
+            .fields
+            .iter_mut()
+            .find(|f| std::ptr::eq(f.receiver, receiver) && f.key == key)
+        {
+            field.written |= write;
+            return Some(field.slot);
+        }
+        let slot = self.slot(receiver.integer_field(key, &mut 0)?);
+        self.fields.push(FieldSlot {
+            receiver,
+            key,
+            slot,
+            written: write,
+        });
+        Some(slot)
     }
 
     /// Lower a checked integer expression and give the result a fresh slot.
@@ -232,9 +287,17 @@ impl<'a> Plan<'a> {
     fn lower(&mut self, body: &[Instruction], outputs: &[Register]) -> Option<Vec<usize>> {
         use Instruction::*;
         let mut regs: Vec<Option<Input<'a>>> = vec![None; self.chunk.register_count as usize + 1];
-        for ins in body {
+        let mut instructions = body.iter();
+        while let Some(ins) = instructions.next() {
             let (dst, input) = match ins {
-                LoadConst { dst, constant } => (*dst, Input::Number(self.literal(*constant)?)),
+                LoadConst { dst, constant } => {
+                    let input = match self.chunk.constants.get(*constant as usize)? {
+                        Value::Str(text) => Input::Text(text),
+                        Value::Int(n) => Input::Number(self.slot(*n)),
+                        _ => return None,
+                    };
+                    (*dst, input)
+                }
                 LoadGlobal { dst, symbol } => (*dst, self.binding(*symbol, false, false)?),
                 Binary { op, lhs, rhs } => {
                     let l = regs.get_mut(*lhs as usize)?.take()?.number()?;
@@ -246,7 +309,11 @@ impl<'a> Plan<'a> {
                     };
                     (*lhs, Input::Number(self.binary(op, l, r)?))
                 }
-                GetProperty { dst, object, key } if dst == object => {
+                GetProperty {
+                    dst,
+                    object,
+                    key: BinaryOperand::Register(key),
+                } if dst == object => {
                     let Input::Array(array) = regs.get_mut(*object as usize)?.take()? else {
                         return None;
                     };
@@ -266,14 +333,84 @@ impl<'a> Plan<'a> {
                             self.ops.push(Operation::Field(slot, name, 0));
                             Input::Number(slot)
                         }
+                        Input::Object(receiver) => {
+                            Input::Number(self.field(receiver, name, false)?)
+                        }
                         Input::Text(text) if name == "char_code_at" => Input::CodeAt(text),
                         _ => return None,
                     };
                     (*object, result)
                 }
+                SetProperty {
+                    object,
+                    key: BinaryOperand::Constant(id),
+                    value,
+                } => {
+                    // A discarded field assignment must consume exactly its own
+                    // expression. A live result could observe a later field update.
+                    let Input::Object(receiver) = regs.get_mut(*object as usize)?.take()? else {
+                        return None;
+                    };
+                    let rhs = regs.get_mut(*value as usize)?.take()?.number()?;
+                    let Value::Str(key) = self.chunk.constants.get(*id as usize)? else {
+                        return None;
+                    };
+                    let (Some(Move { dst, src, .. }), Some(Pop { src: discard })) =
+                        (instructions.next(), instructions.next())
+                    else {
+                        return None;
+                    };
+                    if dst != object
+                        || src != value
+                        || discard != object
+                        || regs.iter().any(Option::is_some)
+                    {
+                        return None;
+                    }
+                    let slot = self.field(receiver, key, true)?;
+                    self.ops.push(Operation::Set(slot, rhs));
+                    continue;
+                }
                 Call { dst, callee, args } if dst == callee => {
                     let result = match regs.get_mut(*callee as usize)?.take()? {
-                        Input::Function(f) => self.leaf(f, args, &mut regs)?,
+                        // A string literal or read-only binding is invariant. Fold only
+                        // proven pure pipelines that end in a scalar length. A later
+                        // write to the binding invalidates the entire plan.
+                        Input::Function(f)
+                            if args.len() == 1
+                                && matches!(regs.get(args[0] as usize)?, Some(Input::Text(_))) =>
+                        {
+                            let Input::Text(text) = regs.get_mut(args[0] as usize)?.take()? else {
+                                return None;
+                            };
+                            let chain = super::batch::TextChain::compile(f)?;
+                            let Value::Int(n) = chain.eval(Value::Str(text.to_owned()))? else {
+                                return None;
+                            };
+                            self.slot(n)
+                        }
+                        Input::Function(f) if f.chunk.code.len() <= 5 => {
+                            self.leaf(f, args, &mut regs)?
+                        }
+                        Input::Function(f)
+                            if f.params.len() == args.len()
+                                && f.chunk.code.len() <= MAX_LOOP_INSTRUCTIONS
+                                && (f.chunk.register_count as usize) < CALL_SLOTS
+                                && f.chunk.local_symbols.len() <= CALL_SLOTS
+                                && f.chunk.code.iter().all(|op| match op {
+                                    LoadGlobal { symbol, .. } => f.chunk.is_local(*symbol),
+                                    Call { .. } | TryIntegerLoop { .. } => false,
+                                    _ => true,
+                                }) =>
+                        {
+                            let inputs = args
+                                .iter()
+                                .map(|a| regs.get_mut(*a as usize)?.take()?.number())
+                                .collect::<Option<Box<[_]>>>()?;
+                            let result = self.slot(0);
+                            self.ops.push(Operation::Invoke(result, f, inputs));
+                            result
+                        }
                         Input::CodeAt(text) if args.len() == 1 => {
                             let index = regs.get_mut(args[0] as usize)?.take()?.number()?;
                             let result = self.slot(0);
@@ -321,12 +458,26 @@ impl<'a> Plan<'a> {
     #[inline]
     fn run(&mut self, row: Option<&Value>) -> Option<()> {
         let s = &mut self.slots;
-        for op in &mut self.ops {
+        let mut ops = self.ops.iter_mut();
+        while let Some(op) = ops.next() {
             match *op {
-                Operation::Guard(a, b, test) => {
-                    if !test(s[a], s[b]) {
-                        return Some(());
+                Operation::Guard(a, b, test, skip) => {
+                    if !test(s[a], s[b]) && skip > 0 {
+                        ops.nth(skip - 1)?;
                     }
+                }
+                Operation::Invoke(dst, function, ref inputs) => {
+                    let mut locals = [Scalar::Unset; CALL_SLOTS];
+                    for (param, slot) in function.params.iter().zip(inputs.iter()) {
+                        *locals.get_mut(param.symbol as usize)? = Scalar::Int(s[*slot]);
+                    }
+                    let mut call = IntegerCall {
+                        vm: self.vm,
+                        function,
+                        recursive: None,
+                        remaining: MAX_LOOP_INSTRUCTIONS,
+                    };
+                    s[dst] = call.run(locals, 0)?.number()?;
                 }
                 Operation::Field(d, key, ref mut index) => {
                     let Value::Object(fields) = row? else {
@@ -379,7 +530,7 @@ impl<'a> Plan<'a> {
         })
     }
 
-    /// A single trailing conditional may skip an update but cannot introduce
+    /// A single forward conditional may skip an update but cannot introduce
     /// a binding: its value would be undefined on a path that skips the write.
     fn lower_body(&mut self, body: &[Instruction], end: u32) -> Option<()> {
         use Instruction::*;
@@ -393,12 +544,15 @@ impl<'a> Plan<'a> {
             else {
                 return None;
             };
-            let [JumpIfFalse { condition, target }, actions @ .., Jump { target: exit }] = update
-            else {
+            let [JumpIfFalse { condition, target }, rest @ ..] = update else {
+                return None;
+            };
+            let tail_len = (end.checked_sub(1)?.checked_sub(*target)?) as usize;
+            let (then, tail) = rest.split_at_checked(rest.len().checked_sub(tail_len)?)?;
+            let [actions @ .., Jump { target: exit }] = then else {
                 return None;
             };
             if lhs != condition
-                || *target != end - 1
                 || exit != target
                 || actions.iter().any(|op| matches!(op, StoreMove { .. }))
             {
@@ -406,8 +560,14 @@ impl<'a> Plan<'a> {
             }
             let a = self.lower(prefix, &[*lhs])?[0];
             let b = self.literal(*id)?;
-            self.ops.push(Operation::Guard(a, b, Self::comparison(op)?));
+            let guard = self.ops.len();
+            let test = Self::comparison(op)?;
+            self.ops.push(Operation::Guard(a, b, test, 0));
             self.lower(actions, &[])?;
+            self.ops[guard] = Operation::Guard(a, b, test, self.ops.len() - guard - 1);
+            if !tail.is_empty() {
+                self.lower(tail, &[])?;
+            }
         } else {
             self.lower(body, &[])?;
         }
@@ -458,6 +618,11 @@ impl<'a> Plan<'a> {
 
     /// Only publish results once the entire loop has succeeded.
     fn writes(self) -> Vec<(SymbolId, Value)> {
+        for field in self.fields.into_iter().filter(|field| field.written) {
+            // All fields were resolved before execution, and no VM callback
+            // or structural mutation can run between resolution and commit.
+            field.receiver.borrow_mut()[field.key] = Value::Int(self.slots[field.slot]);
+        }
         self.bindings
             .iter()
             .filter(|b| b.written)
@@ -838,5 +1003,205 @@ impl Vm {
         let mut plan = Plan::new(self, chunk, locals);
         plan.execute(code, registers, end)?;
         Some(plan.writes())
+    }
+}
+
+/// A private call frame never holds heap values or externally visible bindings.
+#[derive(Clone, Copy)]
+enum Scalar {
+    /// Reading an uninitialized slot requires ordinary empty-value semantics.
+    Unset,
+    /// An unboxed integer.
+    Int(i64),
+    /// Keep comparison results distinct from numbers on return.
+    Bool(bool),
+    /// A resolved call to this exact function, including the defining chunk.
+    Recursive,
+}
+
+impl Scalar {
+    /// Reject coercions before they can change the result of an expression.
+    #[inline]
+    fn number(self) -> Option<i64> {
+        if let Self::Int(n) = self {
+            Some(n)
+        } else {
+            None
+        }
+    }
+
+    /// Compare in the same numeric domain as the ordinary VM.
+    #[inline]
+    fn binary(op: &TokenKind, a: i64, b: i64) -> Option<Self> {
+        Some(match op {
+            TokenKind::Plus => Self::Int(a.checked_add(b)?),
+            TokenKind::Minus => Self::Int(a.checked_sub(b)?),
+            TokenKind::Multiply => Self::Int(a.checked_mul(b)?),
+            TokenKind::Modulo => Self::Int(a.checked_rem(b)?),
+            _ => Self::Bool(Plan::comparison(op)?(a, b)),
+        })
+    }
+
+    /// Materialize a result only when leaving scalar execution.
+    #[inline]
+    fn value(self) -> Option<Value> {
+        match self {
+            Self::Int(n) => Some(Value::Int(n)),
+            Self::Bool(b) => Some(Value::Bool(b)),
+            _ => None,
+        }
+    }
+}
+
+/// Bound scratch space and total speculative work, even for nonterminating
+/// bytecode. No validation or resolution survives the outermost invocation.
+struct IntegerCall<'a> {
+    /// Read-only VM used to resolve the actual target of a recursive call.
+    vm: &'a Vm,
+    /// The function is never looked up by its declared name alone.
+    function: &'a FunctionChunk,
+    /// A verified global binding stays stable because no writes can escape.
+    recursive: Option<SymbolId>,
+    /// Shared across child calls and backwards branches.
+    remaining: usize,
+}
+
+/// Keep stack use independent of the declared size of a script.
+const CALL_SLOTS: usize = 16;
+
+impl IntegerCall<'_> {
+    /// Require the original owner even if another script declares an identically named function.
+    fn resolve_self(&mut self, symbol: SymbolId) -> Option<Scalar> {
+        if self.recursive != Some(symbol) {
+            let name = self.function.chunk.symbols.name(symbol)?;
+            let Value::BoundFunction(id, owner) = self.vm.global_value_for_name(name)? else {
+                return None;
+            };
+            if !std::ptr::eq(owner.functions.get(id)?, self.function) {
+                return None;
+            }
+            self.recursive = Some(symbol);
+        }
+        Some(Scalar::Recursive)
+    }
+
+    /// Interpret only reached instructions. Side effects, dynamic coercions, and
+    /// arithmetic errors restart the original frame before any state is published.
+    fn run(&mut self, mut locals: [Scalar; CALL_SLOTS], depth: u8) -> Option<Scalar> {
+        use Instruction::*;
+        let function = self.function;
+        let chunk = &function.chunk;
+        let code = &chunk.code;
+        self.remaining = self.remaining.checked_sub(code.len())?;
+        let mut regs = [Scalar::Unset; CALL_SLOTS];
+        let mut ip = 0;
+        let constant = |id: u32| match chunk.constants.get(id as usize)? {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        };
+        loop {
+            let op = code.get(ip)?;
+            ip += 1;
+            match *op {
+                LoadConst { dst, constant: id } => regs[dst as usize] = Scalar::Int(constant(id)?),
+                LoadGlobal { dst, symbol } => {
+                    regs[dst as usize] = if chunk.is_local(symbol) {
+                        locals[symbol as usize]
+                    } else {
+                        self.resolve_self(symbol)?
+                    };
+                }
+                StoreMove { symbol, src } | StoreGlobal { symbol, src }
+                    if chunk.is_local(symbol) =>
+                {
+                    locals[symbol as usize] = regs[src as usize];
+                }
+                Binary { ref op, lhs, rhs } => {
+                    let b = match rhs {
+                        BinaryOperand::Register(r) => regs[r as usize].number()?,
+                        BinaryOperand::Constant(c) => constant(c)?,
+                    };
+                    let slot = &mut regs[lhs as usize];
+                    *slot = Scalar::binary(op, slot.number()?, b)?;
+                }
+                AddAssign { symbol, rhs } if chunk.is_local(symbol) => {
+                    let n = &mut locals[symbol as usize];
+                    *n = Scalar::Int(n.number()?.checked_add(regs[rhs as usize].number()?)?);
+                }
+                StepBinding { symbol, delta } if chunk.is_local(symbol) => {
+                    let n = &mut locals[symbol as usize];
+                    *n = Scalar::Int(n.number()?.checked_add(i64::from(delta))?);
+                }
+                JumpIfFalse { condition, target } if target as usize >= ip => {
+                    match regs[condition as usize] {
+                        Scalar::Bool(false) | Scalar::Int(0) => ip = target as usize,
+                        Scalar::Bool(true) | Scalar::Int(_) => (),
+                        _ => return None,
+                    }
+                }
+                Jump { target } => {
+                    if (target as usize) < ip {
+                        self.remaining = self.remaining.checked_sub(code.len())?;
+                    }
+                    ip = target as usize;
+                }
+                TryIntegerLoop { .. } => (),
+                Call {
+                    callee,
+                    ref args,
+                    dst,
+                } if depth > 0
+                    && matches!(regs[callee as usize], Scalar::Recursive)
+                    && args.len() == function.params.len() =>
+                {
+                    let mut child = [Scalar::Unset; CALL_SLOTS];
+                    for (param, reg) in function.params.iter().zip(args) {
+                        child[param.symbol as usize] = Scalar::Int(regs[*reg as usize].number()?);
+                    }
+                    regs[dst as usize] = self.run(child, depth - 1)?;
+                }
+                Return { src } => return Some(regs[src as usize]),
+                _ => return None,
+            }
+        }
+    }
+}
+
+impl Vm {
+    /// Run small local integer functions with branches, loops and direct
+    /// recursion. Methods, captures and deadline-bearing calls stay in the VM.
+    pub(super) fn integer_function(
+        &self,
+        function: &FunctionChunk,
+        args: &[Value],
+    ) -> Option<Value> {
+        let chunk = &function.chunk;
+        if !matches!(args.first(), Some(Value::Int(_)))
+            || args.len() != function.params.len()
+            || chunk.register_count as usize >= CALL_SLOTS
+            || chunk.local_symbols.len() > CALL_SLOTS
+            || chunk.code.len() > 128
+        {
+            return None;
+        }
+        let mut locals = [Scalar::Unset; CALL_SLOTS];
+        for (param, arg) in function.params.iter().zip(args) {
+            let Value::Int(n) = arg else { return None };
+            *locals.get_mut(param.symbol as usize)? = Scalar::Int(*n);
+        }
+        IntegerCall {
+            vm: self,
+            function,
+            recursive: None,
+            remaining: 1 << 21,
+        }
+        .run(locals, 24)?
+        .value()
+    }
+
+    /// Reuse the same comparison and arithmetic rules in mixed-value frames.
+    #[inline]
+    pub(super) fn integer_binary(op: &TokenKind, a: i64, b: i64) -> Option<Value> {
+        Scalar::binary(op, a, b)?.value()
     }
 }

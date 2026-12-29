@@ -617,7 +617,7 @@ impl Value {
         Self::Object(Rc::new(BtObject::new(fields)))
     }
 
-    /// Build an independently mutable record from a JSON array's shared keys.
+    /// Build an independently mutable record with shared, ordered field names.
     pub(crate) fn decoded_record(keys: Rc<[String]>, values: Vec<Value>) -> Self {
         debug_assert_eq!(keys.len(), values.len());
         Self::Object(Rc::new(BtObject {

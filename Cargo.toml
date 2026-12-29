@@ -1,6 +1,6 @@
 [package]
 name = "bt"
-version = "1.1.4"
+version = "1.2.0"
 authors = ["Lifeng Yan"]
 license = "MIT OR Apache-2.0"
 edition = "2021"
@@ -60,7 +60,7 @@ required-features = ["desktop"]
 winresource = "0.1"
 tauri-utils = { version = "=2.9.3", features = ["build-2"] }
 serde = "1.0.211"
-serde_json = "1.0.132"
+serde_json = "1.0.157"
 
 # Keep local desktop iteration incremental and avoid debug-symbol/link-time overhead.
 [profile.dev]
@@ -81,7 +81,7 @@ codegen-units = 16
 [profile.perf.package."*"]
 opt-level = "s"
 
-# Favor a compact release binary.
+# Keep dependencies compact while optimizing the interpreter for throughput.
 [profile.release]
 opt-level = "z"          # Optimize for size (s or z; z is more aggressive).
 lto = true               # Link-time optimization removes unused code.
@@ -89,29 +89,33 @@ codegen-units = 1        # Fewer parallel codegen units allow better optimizatio
 strip = true             # Strip symbols to reduce binary size by roughly 30-50%.
 panic = "abort"          # Omit panic stack-unwinding code.
 
+[profile.release.package.bt]
+opt-level = 3
+
 [dependencies]
+crossbeam-channel = "0.5.16"
 bt-extension-sdk = { path = "crates/bt-extension-sdk", features = ["host-process"], optional = true }
 salvo = { package = "salvo_core", version = "0.96.0", default-features = false, features = ["server", "server-handle", "http1", "http2", "fix-http1-request-uri", "matched-path", "cookie", "rustls", "ring", "tls12"] }
 salvo_extra = { version = "0.96.0", default-features = false, features = ["affix-state"] }
 salvo-session = { version = "0.96.0", default-features = false }
 salvo-serve-static = { version = "0.96.0", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
-sqlx = { version = "0.9.0", default-features = false, features = ["json", "mysql", "chrono", "runtime-tokio", "tls-rustls-ring-webpki"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["json", "mysql", "chrono", "runtime-tokio", "tls-rustls-ring-webpki"] }
 tokio = { version = "1.41.0", features = ["full"] }
 tokio-tungstenite = "0.29.0"
 futures-util = "0.3"
-url = "2.5.2"
+url = "2.5.9"
 regex = "1.11.0"
 chrono = "0.4.44"
 serde = { version = "1.0.211", features = ["derive"] }
-serde_json = "1.0.132"
+serde_json = "1.0.157"
 serde_regex = "1.1.0"
 semver = "1.0.28"
 glob = "0.3"
-zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
-wasmparser = { version = "0.251.0", default-features = false, features = ["std"], optional = true }
-wasmtime = { version = "46.0.1", default-features = false, features = ["cache", "cranelift", "runtime", "std"], optional = true }
-wasmtime-wasi = { version = "46.0.1", default-features = false, features = ["p1"], optional = true }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+wasmparser = { version = "0.254.2", default-features = false, features = ["std"], optional = true }
+wasmtime = { version = "48.0.12", default-features = false, features = ["cache", "cranelift", "runtime", "std"], optional = true }
+wasmtime-wasi = { version = "48.0.12", default-features = false, features = ["p1"], optional = true }
 notify = { version = "8.2.0", optional = true }
 tauri = { version = "=2.11.5", features = ["devtools", "image-ico", "macos-private-api", "tray-icon", "unstable"], optional = true }
 tauri-runtime = { version = "=2.11.3", optional = true }

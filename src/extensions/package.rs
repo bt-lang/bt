@@ -188,7 +188,10 @@ fn scan_zip_entries(
             .by_index(index)
             .map_err(|err| format!("Failed to read zip entry: {}", err))?;
         let is_dir = entry.is_dir();
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|err| format!("Invalid extension ZIP entry name: {err}"))?
+            .into_owned();
         let Some(path) = normalize_zip_entry_path(&raw_name, is_dir)? else {
             continue;
         };

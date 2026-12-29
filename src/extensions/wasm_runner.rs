@@ -23,7 +23,7 @@ use wasmtime::{
     TypedFunc, UpdateDeadline, ValType,
 };
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 use crate::extensions::bindings::{BindingParam, BindingParamRole, BindingValueType};
 use crate::extensions::manager::ExtObject;
@@ -1530,20 +1530,15 @@ fn configure_wasi_preopens(
     let Some(project_root) = &module.canonical_project_root else {
         return Ok(());
     };
-    wasi.preopened_dir(
-        project_root,
-        ".",
-        DirPerms::READ | DirPerms::MUTATE,
-        FilePerms::READ | FilePerms::WRITE,
-    )
-    .map_err(|err| {
-        format!(
-            "Extension `{}` failed to preopen WASI project directory `{}`: {}",
-            module.module_name,
-            bt_path::path_text(project_root),
-            err
-        )
-    })?;
+    wasi.preopened_dir(project_root, ".", FsPerms::ReadWrite)
+        .map_err(|err| {
+            format!(
+                "Extension `{}` failed to preopen WASI project directory `{}`: {}",
+                module.module_name,
+                bt_path::path_text(project_root),
+                err
+            )
+        })?;
     Ok(())
 }
 

@@ -692,16 +692,9 @@ fn should_parse_form_data(content_type: Option<&HeaderValue>) -> bool {
     let Ok(content_type) = content_type.to_str() else {
         return false;
     };
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        media_type.as_str(),
-        "application/x-www-form-urlencoded" | "multipart/form-data"
-    )
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        || media_type.eq_ignore_ascii_case("multipart/form-data")
 }
 
 /// Validates the request header count and cumulative byte size.
@@ -850,35 +843,32 @@ fn request_context_from_snapshot(
     let url = Value::Str(snapshot.url);
     let server = server_value(snapshot.server);
 
-    let mut web = IndexMap::with_capacity(12);
-    web.insert("url".to_string(), url);
-    web.insert("get".to_string(), get);
-    web.insert("post".to_string(), post);
-    web.insert("method".to_string(), method);
-    web.insert("server".to_string(), server);
-    web.insert("files".to_string(), files);
-    web.insert("cookie".to_string(), cookie);
-    web.insert("session".to_string(), session);
-    web.insert(
-        "header".to_string(),
-        Value::NativeFunction("header".to_string()),
+    // Share only the fixed field names. Every request owns new values and
+    // a new object, including its session, nested objects and mutable headers.
+    thread_local! {
+        static WEB_KEYS: Rc<[String]> = Rc::from([
+            "url", "get", "post", "method", "server", "files", "cookie", "session",
+            "header", "status_code", "redirect", "send_file",
+        ].map(str::to_owned));
+    }
+    let web = Value::decoded_record(
+        WEB_KEYS.with(Rc::clone),
+        vec![
+            url,
+            get,
+            post,
+            method,
+            server,
+            files,
+            cookie,
+            session,
+            Value::NativeFunction("header".to_owned()),
+            Value::NativeFunction("status_code".to_owned()),
+            Value::NativeFunction("redirect".to_owned()),
+            Value::NativeFunction("send_file".to_owned()),
+        ],
     );
-    web.insert(
-        "status_code".to_string(),
-        Value::NativeFunction("status_code".to_string()),
-    );
-    web.insert(
-        "redirect".to_string(),
-        Value::NativeFunction("redirect".to_string()),
-    );
-    web.insert(
-        "send_file".to_string(),
-        Value::NativeFunction("send_file".to_string()),
-    );
-
-    Ok(WebRequestContext {
-        web: object_value(web),
-    })
+    Ok(WebRequestContext { web })
 }
 
 /// Injects the request context.
@@ -891,7 +881,7 @@ fn web_context_field(vm: &Vm, key: &str) -> Option<Value> {
     let Value::Object(values) = vm.get_global("web")? else {
         return None;
     };
-    values.borrow().get(key).cloned()
+    values.get_cloned(key)
 }
 
 /// Captures a Cookie snapshot.
@@ -933,7 +923,7 @@ fn session_value(text: String) -> Value {
 fn query_object(query: &str) -> Value {
     let mut values = IndexMap::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        values.insert(key.to_string(), Value::Str(value.to_string()));
+        values.insert(key.into_owned(), Value::Str(value.into_owned()));
     }
     object_value(values)
 }
@@ -1082,25 +1072,27 @@ fn server_value(server: WebServerSnapshot) -> Value {
             .map(|(key, value)| (key, Value::Str(value)))
             .collect(),
     );
-    let mut values = IndexMap::with_capacity(8);
-    values.insert("method".to_string(), Value::Str(server.method));
-    values.insert("version".to_string(), Value::Str(server.version));
-    values.insert("scheme".to_string(), Value::Str(server.scheme));
-    values.insert("headers".to_string(), headers);
-    values.insert("local_addr".to_string(), Value::Str(server.local_addr));
-    values.insert("remote_addr".to_string(), Value::Str(server.remote_addr));
-    values.insert(
-        "ip".to_string(),
-        server.ip.map(Value::Str).unwrap_or(Value::Null),
-    );
-    values.insert(
-        "port".to_string(),
-        server
-            .port
-            .map(|port| Value::Int(port as i64))
-            .unwrap_or(Value::Null),
-    );
-    object_value(values)
+    thread_local! {
+        static SERVER_KEYS: Rc<[String]> = Rc::from([
+            "method","version","scheme","headers","local_addr","remote_addr","ip","port",
+        ].map(str::to_owned));
+    }
+    Value::decoded_record(
+        SERVER_KEYS.with(Rc::clone),
+        vec![
+            Value::Str(server.method),
+            Value::Str(server.version),
+            Value::Str(server.scheme),
+            headers,
+            Value::Str(server.local_addr),
+            Value::Str(server.remote_addr),
+            server.ip.map(Value::Str).unwrap_or(Value::Null),
+            server
+                .port
+                .map(|port| Value::Int(i64::from(port)))
+                .unwrap_or(Value::Null),
+        ],
+    )
 }
 
 /// Writes response controls.
@@ -1109,17 +1101,12 @@ fn write_response_controls(
     control: &BtWebResponse,
     default_content_type: bool,
 ) -> Result<(), String> {
-    res.headers_mut().insert(
-        "Server",
-        "BT".parse()
-            .map_err(|err| format!("Failed to parse response header: {}", err))?,
-    );
+    res.headers_mut()
+        .insert("Server", HeaderValue::from_static("BT"));
     if default_content_type {
         res.headers_mut().insert(
             "Content-Type",
-            "text/html; charset=utf-8"
-                .parse()
-                .map_err(|err| format!("Failed to parse response header: {}", err))?,
+            HeaderValue::from_static("text/html; charset=utf-8"),
         );
     }
     for (key, value) in &control.headers {
@@ -1171,6 +1158,9 @@ fn write_cookies(
     let Some(values) = values else {
         return Ok(());
     };
+    if values.is_empty() && req.cookies().iter().next().is_none() {
+        return Ok(());
+    }
     let expired_time = OffsetDateTime::now_utc() - Duration::days(1);
     for cookie in req.cookies().iter() {
         if cookie.name() == BT_SESSION_COOKIE_NAME {
@@ -1321,6 +1311,58 @@ mod tests {
         assert!(validate_header_totals(2, 16, &limits).is_ok());
         assert!(validate_header_totals(3, 16, &limits).is_err());
         assert!(validate_header_totals(2, 17, &limits).is_err());
+    }
+
+    /// A worker may reuse field names but never the contents of a previous request.
+    #[test]
+    fn request_records_keep_values_isolated() {
+        let make = || {
+            request_context_from_snapshot(WebRequestSnapshot {
+                method: "GET".into(),
+                url: "items".into(),
+                query: "id=1&id=2&name=%20ALICE%20".into(),
+                post: vec![],
+                files: vec![],
+                cookies: vec![],
+                session_json: String::new(),
+                server: WebServerSnapshot {
+                    method: "GET".into(),
+                    version: "HTTP/1.1".into(),
+                    scheme: "http".into(),
+                    headers: vec![("accept".into(), "text/plain".into())],
+                    local_addr: "localhost".into(),
+                    remote_addr: "remote".into(),
+                    ip: None,
+                    port: Some(8080),
+                },
+            })
+            .unwrap()
+        };
+        let Value::Object(first) = make().web else {
+            panic!("expected web object")
+        };
+        let Value::Object(second) = make().web else {
+            panic!("expected web object")
+        };
+        first.borrow_mut().insert("url".into(), Value::Null);
+        assert_eq!(second.get_cloned("url"), Some(Value::Str("items".into())));
+        for key in ["get", "post", "cookie", "session", "files", "server"] {
+            let Some(Value::Object(a)) = first.get_cloned(key) else {
+                panic!("missing {key}")
+            };
+            let Some(Value::Object(b)) = second.get_cloned(key) else {
+                panic!("missing {key}")
+            };
+            assert!(!Rc::ptr_eq(&a, &b));
+            if key == "get" {
+                assert_eq!(b.get_cloned("id"), Some(Value::Str("2".into())));
+                assert_eq!(b.get_cloned("name"), Some(Value::Str(" ALICE ".into())));
+            }
+            if key == "server" {
+                assert_eq!(b.get_cloned("ip"), Some(Value::Null));
+                assert_eq!(b.get_cloned("port"), Some(Value::Int(8080)));
+            }
+        }
     }
 
     /// Only standard form Content-Types should trigger form parsing.

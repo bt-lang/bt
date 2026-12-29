@@ -3,10 +3,11 @@
 //! The shared Tokio runtime and bounded blocking pool are initialized lazily, only when a standard-library operation performs I/O.
 //! The VM instruction hot path never reads this global state, so it incurs no additional lock contention.
 
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
 use std::time::{Duration, Instant};
@@ -217,7 +218,7 @@ struct AsyncRuntime {
 /// Bounded blocking thread pool.
 struct BlockingPool {
     /// Task sending end; when closed, leave it empty and discard the sending end, allowing the worker thread to exit naturally.
-    sender: Mutex<Option<SyncSender<BlockingJob>>>,
+    sender: Mutex<Option<Sender<BlockingJob>>>,
     /// Worker thread handle.
     workers: Mutex<Vec<ThreadJoinHandle<()>>>,
     /// Blocking pool sharing statistics.
@@ -319,8 +320,7 @@ impl AsyncRuntime {
 impl BlockingPool {
     /// Creates a bounded blocking thread pool.
     fn start(config: IoConfig) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::sync_channel(config.blocking_queue_limit);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let (sender, receiver) = bounded(config.blocking_queue_limit);
         let stats = Arc::new(BlockingPoolStats {
             queued: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
@@ -744,20 +744,10 @@ fn fallback_config() -> IoConfig {
 }
 
 /// Runs the blocking-worker loop.
-fn blocking_worker_loop(
-    receiver: Arc<Mutex<Receiver<BlockingJob>>>,
-    stats: Arc<BlockingPoolStats>,
-) {
-    loop {
-        let task = {
-            let receiver = receiver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            receiver.recv()
-        };
-        let Ok(task) = task else {
-            break;
-        };
+fn blocking_worker_loop(receiver: Receiver<BlockingJob>, stats: Arc<BlockingPoolStats>) {
+    // Each worker can wait directly on the bounded queue. Receiving one
+    // request no longer wakes a second worker just to acquire a receiver lock.
+    while let Ok(task) = receiver.recv() {
         stats.queued.fetch_sub(1, Ordering::Relaxed);
         stats.running.fetch_add(1, Ordering::Relaxed);
         task();

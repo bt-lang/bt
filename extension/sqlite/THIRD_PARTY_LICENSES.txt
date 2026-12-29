@@ -250,7 +250,7 @@ Used by:
 - bitflags 2.13.0 (https://github.com/bitflags/bitflags)
 - cc 1.2.65 (https://github.com/rust-lang/cc-rs)
 - find-msvc-tools 0.1.9 (https://github.com/rust-lang/cc-rs)
-- hashbrown 0.16.1 (https://github.com/rust-lang/hashbrown)
+- hashbrown 0.17.2 (https://github.com/rust-lang/hashbrown)
 - pkg-config 0.3.33 (https://github.com/rust-lang/pkg-config-rs)
 - smallvec 1.15.2 (https://github.com/servo/rust-smallvec)
 
@@ -460,7 +460,7 @@ limitations under the License.
 Apache License 2.0
 
 Used by:
-- hashlink 0.11.1 (https://github.com/djc/hashlink)
+- hashlink 0.12.3 (https://github.com/djc/hashlink)
 
                               Apache License
                         Version 2.0, January 2004
@@ -956,8 +956,8 @@ limitations under the License.
 MIT License
 
 Used by:
-- libsqlite3-sys 0.37.0 (https://github.com/rusqlite/rusqlite)
-- rusqlite 0.39.0 (https://github.com/rusqlite/rusqlite)
+- libsqlite3-sys 0.40.0 (https://github.com/rusqlite/rusqlite)
+- rusqlite 0.42.0 (https://github.com/rusqlite/rusqlite)
 
 Copyright (c) 2014 The rusqlite developers
 

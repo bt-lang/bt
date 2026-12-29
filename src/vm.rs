@@ -412,8 +412,8 @@ struct FunctionBindings<'a> {
     captures: Option<&'a [Option<LocalCell>]>,
     /// Parameter symbols and optional literal defaults.
     params: &'a [FunctionParam],
-    /// Owned arguments already read from the caller's registers.
-    args: Vec<Value>,
+    /// Consecutive caller registers or an owned argument buffer borrowed for setup.
+    args: &'a mut [Value],
     /// Receiver of a method invocation when present.
     this_value: Option<Value>,
 }
@@ -436,13 +436,18 @@ impl FunctionBindings<'_> {
             }
         }
         // Move arguments into slots and copy mutable defaults for each call.
-        let mut args = self.args.into_iter();
+        let mut args = self.args.iter_mut();
         for param in self.params {
             let value = args
                 .next()
+                .map(|slot| std::mem::replace(slot, Value::Empty))
                 .or_else(|| param.default.as_ref().map(Value::clone_mutable_literal))
                 .unwrap_or(Value::Empty);
             Vm::write_local(locals, param.symbol, value);
+        }
+        // Surplus arguments are consumed before entering the callee as well.
+        for slot in args {
+            *slot = Value::Empty;
         }
         if let Some(value) = self.this_value {
             if let Some(symbol) = chunk.symbols.id("this") {
@@ -461,6 +466,8 @@ struct SourceFrame {
     file: PathBuf,
     /// Directory containing the active source file.
     dir: PathBuf,
+    /// Original compiler paths avoid component-wise comparisons on nested calls.
+    source: Option<(String, String)>,
 }
 
 /// The configured version of the current file compilation cache.
@@ -527,8 +534,10 @@ thread_local! {
 /// Including `allow_template` in the key prevents an include-cached template from bypassing web-entry validation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CompiledFileCacheKey {
-    /// The real file path after normalization.
+    /// Logical absolute entry path, canonical include path, or a mounted resource path.
     path: PathBuf,
+    /// Device and file ID distinguish replacement files and redirected links.
+    identity: Option<(u64, u64)>,
     /// Whether the current caller allows the `# TPL` template file to be compiled into an executable template output.
     allow_template: bool,
 }
@@ -657,6 +666,7 @@ pub fn compile_cached_file(path: &Path, allow_template: bool) -> Result<Rc<Chunk
         // bounded bytecode cache without stat, fingerprint or repeated decryption.
         let key = CompiledFileCacheKey {
             path: path.to_path_buf(),
+            identity: None,
             allow_template,
         };
         if let Some(hit) = cached_compiled_chunk(&key, None, None, 0) {
@@ -669,22 +679,16 @@ pub fn compile_cached_file(path: &Path, allow_template: bool) -> Result<Rc<Chunk
         store_compiled_chunk(key, None, 0, mode, fingerprint, bytes, chunk.clone());
         return Ok(chunk);
     }
-    let cache_path = compiled_file_cache_path(path);
-    let cache_key = CompiledFileCacheKey {
-        path: cache_path.clone(),
-        allow_template,
-    };
-    let metadata = fs::metadata(&cache_path).map_err(|err| {
+    let (cache_key, metadata) = disk_cache_key(path, allow_template).map_err(|err| {
         format!(
             "failed to read `{}` meta information: {}",
             path.display(),
             err
         )
     })?;
-    let modified = metadata.modified().ok();
-    let len = metadata.len();
+    let EntryMetadata { modified, len } = metadata;
 
-    if let Some(chunk) = cached_compiled_chunk(&cache_key, Some(&cache_path), modified, len) {
+    if let Some(chunk) = cached_compiled_chunk(&cache_key, Some(&cache_key.path), modified, len) {
         return Ok(chunk);
     }
 
@@ -751,9 +755,99 @@ fn compile_source_chunk(
     Ok((chunk, source_mode, source_fingerprint))
 }
 
-/// Generates the file path used by the compilation cache.
-fn compiled_file_cache_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// Only these attributes are needed to revalidate a cached file.
+struct EntryMetadata {
+    /// Modification time with the filesystem's original resolution.
+    modified: Option<SystemTime>,
+    /// File length in bytes.
+    len: u64,
+}
+
+impl From<fs::Metadata> for EntryMetadata {
+    /// Keep the fallback behavior for filesystems without timestamps.
+    fn from(metadata: fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+}
+
+/// Validate every request on its blocking worker. Absolute script entries already
+/// have a stable logical path, so a filesystem identity can replace repeated
+/// path canonicalization. Includes retain their canonical alias-sharing rules.
+fn disk_cache_key(
+    path: &Path,
+    allow_template: bool,
+) -> std::io::Result<(CompiledFileCacheKey, EntryMetadata)> {
+    #[cfg(any(windows, unix))]
+    if !allow_template && path.is_absolute() {
+        if let Some((identity, metadata)) = entry_identity(path)? {
+            let key = CompiledFileCacheKey {
+                path: path.to_owned(),
+                identity: Some(identity),
+                allow_template,
+            };
+            return Ok((key, metadata));
+        }
+    }
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let metadata = fs::metadata(&path)?;
+    Ok((
+        CompiledFileCacheKey {
+            path,
+            identity: None,
+            allow_template,
+        },
+        metadata.into(),
+    ))
+}
+
+/// Get the followed file's inode and metadata in the same stat call.
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> std::io::Result<Option<((u64, u64), EntryMetadata)>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    let id = metadata.ino();
+    Ok((id != 0).then(|| ((metadata.dev(), id), metadata.into())))
+}
+
+/// Query the volume and file index through one short-lived handle. Keep no
+/// open files in the cache, so a deployment can replace the entry at any time.
+#[cfg(windows)]
+fn entry_identity(path: &Path) -> std::io::Result<Option<((u64, u64), EntryMetadata)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns a valid handle for this synchronous call, and info
+    // provides writable storage for exactly one BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Ok(None);
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if id == 0 {
+        return Ok(None);
+    }
+    // This same handle query already returned the length and write time.
+    // FILETIME counts 100 ns ticks since 1601, including dates before 1970.
+    const UNIX_TICKS: u64 = 116_444_736_000_000_000;
+    let time = info.ftLastWriteTime;
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let delta = ticks.abs_diff(UNIX_TICKS);
+    let duration = Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32);
+    let modified = if ticks >= UNIX_TICKS {
+        SystemTime::UNIX_EPOCH.checked_add(duration)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(duration)
+    };
+    let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok(Some((
+        (u64::from(info.dwVolumeSerialNumber), id),
+        EntryMetadata { modified, len },
+    )))
 }
 
 /// Reads still valid bytecode from the thread local cache.
@@ -1044,7 +1138,7 @@ pub struct Vm {
     /// The source code location currently being executed, used to map runtime errors back to the source code.
     current_span: Option<SourceSpan>,
     /// Name of the function currently being executed.
-    current_function: Option<String>,
+    current_function: Option<Arc<str>>,
     /// Optional request budget captured once; ordinary CLI execution uses an unchecked loop.
     execution_budget: Option<Arc<crate::io::ExecutionBudget>>,
     /// Maximum collected dynamic response bytes, absent outside bounded Web requests.
@@ -1424,10 +1518,19 @@ impl Vm {
         }
         // Calls within one source file share the same path context. Only a change
         // of definition site needs fresh normalization and a matching stack pop.
-        if self.source_stack.last().is_some_and(|frame| {
-            frame.file == Path::new(&chunk.source_file) && frame.dir == Path::new(&chunk.source_dir)
-        }) {
-            return false;
+        if let Some(frame) = self.source_stack.last_mut() {
+            if let Some((file, dir)) = &frame.source {
+                if file == &chunk.source_file && dir == &chunk.source_dir {
+                    return false;
+                }
+            }
+            if frame.file == Path::new(&chunk.source_file)
+                && frame.dir == Path::new(&chunk.source_dir)
+            {
+                // Pay only when a nested call actually reuses the source frame.
+                frame.source = Some((chunk.source_file.clone(), chunk.source_dir.clone()));
+                return false;
+            }
         }
         let file = if chunk.source_file.is_empty() {
             self.current_source_file_path()
@@ -1441,7 +1544,11 @@ impl Vm {
         } else {
             bt_path::normalize_path(PathBuf::from(&chunk.source_dir))
         };
-        self.source_stack.push(SourceFrame { file, dir });
+        self.source_stack.push(SourceFrame {
+            file,
+            dir,
+            source: None,
+        });
         true
     }
 
@@ -1925,7 +2032,7 @@ impl Vm {
             ip: 0,
             message: format!("Callable BT function not found `{}`", name),
             span: self.current_span.clone(),
-            function: self.current_function.clone(),
+            function: self.current_function.as_deref().map(str::to_owned),
             throw_value: None,
         })?;
 
@@ -1942,7 +2049,7 @@ impl Vm {
                             name
                         ),
                         span: self.current_span.clone(),
-                        function: self.current_function.clone(),
+                        function: self.current_function.as_deref().map(str::to_owned),
                         throw_value: None,
                     })?;
                 self.call_user_function(&owner, function_id, args, 0)
@@ -1972,7 +2079,7 @@ impl Vm {
                     other.type_name()
                 ),
                 span: self.current_span.clone(),
-                function: self.current_function.clone(),
+                function: self.current_function.as_deref().map(str::to_owned),
                 throw_value: None,
             }),
         }
@@ -1986,7 +2093,7 @@ impl Vm {
         &mut self,
         chunk: &Chunk,
         bindings: Option<FunctionBindings<'_>>,
-        function_name: Option<String>,
+        function_name: Option<Arc<str>>,
         owner_hint: Option<Rc<Chunk>>,
     ) -> Result<ExecSignal, VmError> {
         let pushed_source = self.push_source_frame(chunk);
@@ -2114,17 +2221,26 @@ impl Vm {
                         Self::write_origin(&mut origins, *dst, origin, ip)?;
                     }
                     Instruction::LoadGlobal { dst, symbol } => {
-                        let name = Self::symbol_name(chunk, *symbol, ip)?;
                         let local_value = locals.as_deref().and_then(|locals| {
-                            locals
-                                .get(*symbol as usize)
-                                .and_then(LocalSlot::read)
-                                .or_else(|| chunk.is_local(*symbol).then_some(Value::Empty))
+                            match locals.get(*symbol as usize) {
+                                Some(LocalSlot::Inline(Value::Int(n))) => Some(Value::Int(*n)),
+                                Some(LocalSlot::Inline(Value::Float(n))) => Some(Value::Float(*n)),
+                                Some(LocalSlot::Vacant) | None => {
+                                    chunk.is_local(*symbol).then_some(Value::Empty)
+                                }
+                                Some(slot) => slot.read(),
+                            }
                         });
-                        let resolved = local_value
-                            .or_else(|| self.global_value_for_name(name))
-                            .or_else(|| Self::native_function(name))
-                            .or_else(|| Self::native_constant(name));
+                        // Frame slots are addressed by ID. Global and native lookups
+                        // alone need the symbol's string representation.
+                        let resolved = if local_value.is_some() {
+                            local_value
+                        } else {
+                            let name = Self::symbol_name(chunk, *symbol, ip)?;
+                            self.global_value_for_name(name)
+                                .or_else(|| Self::native_function(name))
+                                .or_else(|| Self::native_constant(name))
+                        };
                         let missing = resolved.is_none();
                         let value = resolved.unwrap_or(Value::Empty);
                         Self::write_register(&mut registers, *dst, value, ip)?;
@@ -2204,18 +2320,28 @@ impl Vm {
                                 None,
                             ),
                         };
-                        let value = Self::eval_binary(op, left, right).map_err(|message| {
-                            self.binary_error(
-                                chunk,
-                                ip,
-                                op,
-                                left,
-                                right,
-                                Self::read_origin(&origins, *lhs),
-                                origin,
-                                message,
-                            )
-                        })?;
+                        // Avoid the dynamic conversion and error machinery for
+                        // same-type integers. Ordering uses BT's numeric coercion.
+                        let value = match (left, right) {
+                            (Value::Int(a), Value::Int(b)) => Self::integer_binary(op, *a, *b),
+                            _ => None,
+                        };
+                        let value = if let Some(value) = value {
+                            value
+                        } else {
+                            Self::eval_binary(op, left, right).map_err(|message| {
+                                self.binary_error(
+                                    chunk,
+                                    ip,
+                                    op,
+                                    left,
+                                    right,
+                                    Self::read_origin(&origins, *lhs),
+                                    origin,
+                                    message,
+                                )
+                            })?
+                        };
                         if let BinaryOperand::Register(reg) = rhs {
                             Self::clear_register(&mut registers, &mut origins, *reg, ip)?;
                         }
@@ -2229,6 +2355,14 @@ impl Vm {
                         Self::write_origin(&mut origins, *pattern, self.span_origin(ip), ip)?;
                     }
                     Instruction::StepBinding { symbol, delta } => {
+                        if let Some(LocalSlot::Inline(current)) = locals
+                            .as_deref_mut()
+                            .and_then(|slots| slots.get_mut(*symbol as usize))
+                        {
+                            *current = self.increment_value(current, *delta, ip)?;
+                            ip = next_ip;
+                            continue 'dispatch;
+                        }
                         let name = Self::symbol_name(chunk, *symbol, ip)?;
                         let value = if let Some(slots) = locals
                             .as_deref()
@@ -2313,6 +2447,49 @@ impl Vm {
                         let key = chunk.constants.get(*key as usize).ok_or_else(|| {
                             self.error(ip, "constant pool subscript out of bounds")
                         })?;
+                        // Immediately invoked string methods never escape as first-class
+                        // values. Preserve full dispatch for bounded frames and replace()
+                        // callbacks, which may run script code or report call-site errors.
+                        if !BOUNDED {
+                            if let (
+                                Value::Str(text),
+                                Value::Str(name),
+                                Some(Instruction::Call { dst, callee, args }),
+                            ) = (receiver, key, chunk.code.get(next_ip))
+                            {
+                                if object == callee
+                                    && dst == callee
+                                    && args.is_empty()
+                                    && name != "replace"
+                                    && Self::is_string_method(name)
+                                {
+                                    if let Some(op) = batch::TextOp::parse(name) {
+                                        op.apply(&mut registers[*dst as usize])
+                                            .expect("string receiver");
+                                    } else {
+                                        let result =
+                                            self.call_string_method(text, name, Vec::new());
+                                        Self::write_register(
+                                            &mut registers,
+                                            *dst,
+                                            result,
+                                            next_ip,
+                                        )?;
+                                    }
+                                    let origin =
+                                        chunk.spans.get(next_ip).and_then(Option::as_ref).map(
+                                            |_| ValueOrigin {
+                                                span: next_ip,
+                                                variable: None,
+                                                missing: false,
+                                            },
+                                        );
+                                    Self::write_origin(&mut origins, *dst, origin, next_ip)?;
+                                    ip = next_ip + 1;
+                                    continue 'dispatch;
+                                }
+                            }
+                        }
                         let private =
                             Self::is_this_origin(chunk, Self::read_origin(&origins, *object));
                         let result = self
@@ -2323,18 +2500,19 @@ impl Vm {
                     }
                     Instruction::GetProperty { dst, object, key } => {
                         let object_register = *object;
-                        let key_register = *key;
                         let object = Self::read_register(&registers, object_register, ip)?;
-                        let key = Self::read_register(&registers, key_register, ip)?;
+                        let property = self.property_key(chunk, registers, *key, ip)?;
                         let allow_private = Self::is_this_origin(
                             chunk,
                             Self::read_origin(&origins, object_register),
                         );
                         let value = self
-                            .get_property(object, key, allow_private)
+                            .get_property(object, property, allow_private)
                             .map_err(|message| self.error(ip, message))?;
                         if *dst == object_register {
-                            Self::clear_register(&mut registers, &mut origins, key_register, ip)?;
+                            if let BinaryOperand::Register(key) = key {
+                                Self::clear_register(&mut registers, &mut origins, *key, ip)?;
+                            }
                         }
                         Self::write_register(&mut registers, *dst, value, ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
@@ -2342,7 +2520,7 @@ impl Vm {
                     Instruction::SetProperty { object, key, value } => {
                         let object_register = *object;
                         let object = Self::read_register(&registers, object_register, ip)?;
-                        let key = Self::read_register(&registers, *key, ip)?;
+                        let key = self.property_key(chunk, registers, *key, ip)?;
                         let value = Self::read_register(&registers, *value, ip)?.clone();
                         let allow_private = Self::is_this_origin(
                             chunk,
@@ -2604,7 +2782,10 @@ impl Vm {
                             &mut origins,
                             ip,
                         ) {
-                            value
+                            match value {
+                                Ok(value) => value,
+                                Err(error) => break 'instruction Err(error),
+                            }
                         } else {
                             let mut values = Vec::with_capacity(args.len());
                             for arg in args {
@@ -3180,6 +3361,24 @@ impl Vm {
                 "The VM does not support the binary operator {:?}",
                 op
             )),
+        }
+    }
+
+    /// Read a property key by reference, preserving computed indices across compound writes.
+    #[inline]
+    fn property_key<'a>(
+        &self,
+        chunk: &'a Chunk,
+        registers: &'a [Value],
+        key: BinaryOperand,
+        ip: usize,
+    ) -> Result<&'a Value, VmError> {
+        match key {
+            BinaryOperand::Register(r) => Self::read_register(registers, r, ip),
+            BinaryOperand::Constant(c) => chunk
+                .constants
+                .get(c as usize)
+                .ok_or_else(|| self.error(ip, "constant pool subscript out of bounds")),
         }
     }
 
@@ -3772,11 +3971,17 @@ impl Vm {
                 Ok(())
             }
             Value::Object(values) => {
-                key_text = match key {
-                    Value::Str(text) => text.clone(),
-                    other => other.to_string(),
-                };
-                values.borrow_mut().insert(key_text, value);
+                if let Value::Str(name) = key {
+                    let mut fields = values.borrow_mut();
+                    if let Some(existing) = fields.get_mut(name.as_str()) {
+                        *existing = value;
+                    } else {
+                        fields.insert(name.clone(), value);
+                    }
+                } else {
+                    key_text = key.to_string();
+                    values.borrow_mut().insert(key_text, value);
+                }
                 Ok(())
             }
             Value::Instance(instance) => {
@@ -3815,27 +4020,38 @@ impl Vm {
         }
     }
 
-    /// Avoid a heap argument vector when an array append or scalar leaf can
-    /// consume the caller's registers directly. Failed guards leave them intact.
+    /// Consume a consecutive argument range without a heap vector. The callee
+    /// transfers its inputs into independent locals before running any bytecode.
     fn register_call(
-        &self,
+        &mut self,
         chunk: &Chunk,
         callee: &Value,
         args: &[Register],
         registers: &mut [Value],
         origins: &mut [Option<ValueOrigin>],
         ip: usize,
-    ) -> Option<Value> {
-        if let Value::NativeMethod { receiver, name, .. } = callee {
-            if let (Value::Array(items), "push", [arg]) = (receiver.as_ref(), name.as_str(), args) {
-                let item = Self::take_register(registers, origins, *arg, ip).ok()?;
-                items.borrow_mut().push(item);
-                return Some(Value::Array(items.clone()));
+    ) -> Option<Result<Value, VmError>> {
+        let (owner, id, captures) = match callee {
+            Value::Function(id) => (chunk, *id, None),
+            Value::BoundFunction(id, owner) => (owner.as_ref(), *id, None),
+            Value::Closure(id, owner, cells) => (owner.as_ref(), *id, Some(cells.as_slice())),
+            Value::NativeMethod { receiver, name, .. } => {
+                if let (Value::Array(items), "push", [arg]) =
+                    (receiver.as_ref(), name.as_str(), args)
+                {
+                    let item = Self::take_register(registers, origins, *arg, ip).ok()?;
+                    items.borrow_mut().push(item);
+                    return Some(Ok(Value::Array(items.clone())));
+                }
+                return None;
             }
-            return None;
-        }
-        let (function, captures) = self.scalar_target(chunk, callee, args.len())?;
-        let first = *args.first()? as usize;
+            Value::NativeFunction(name) if name == "int" && args.len() == 1 => {
+                let item = Self::take_register(registers, origins, args[0], ip).ok()?;
+                return Some(Ok(Value::Int(item.to_i64_lossy())));
+            }
+            _ => return None,
+        };
+        let first = args.first().copied().unwrap_or(0) as usize;
         if !args
             .iter()
             .enumerate()
@@ -3845,10 +4061,8 @@ impl Vm {
         }
         let range = first..first + args.len();
         let values = registers.get_mut(range.clone())?;
-        let result = Self::scalar_leaf(function, values, captures)?;
-        values.fill_with(|| Value::Empty);
         origins[range].fill(None);
-        Some(result)
+        Some(self.call_user_function_inner(owner, id, values, None, captures, ip))
     }
 
     /// Return the actual owner and capture table for a short scalar call.
@@ -4056,6 +4270,7 @@ impl Vm {
     }
 
     /// Resolves writes to declared locals or bindings already present in the frame.
+    #[inline(always)]
     fn resolves_local(chunk: &Chunk, locals: &LocalScope, symbol: SymbolId) -> bool {
         chunk.is_local(symbol)
             || locals
@@ -4064,6 +4279,7 @@ impl Vm {
     }
 
     /// Writes a binding, extending the scope for a receiver outside the declared local range.
+    #[inline(always)]
     fn write_local(locals: &mut LocalScope, symbol: SymbolId, value: Value) {
         let index = symbol as usize;
         if index >= locals.len() {
@@ -4155,16 +4371,17 @@ impl Vm {
         &mut self,
         chunk: &Chunk,
         function_id: usize,
-        args: Vec<Value>,
+        mut args: impl AsMut<[Value]>,
         this_value: Option<Value>,
         captures: Option<&[Option<LocalCell>]>,
         ip: usize,
     ) -> Result<Value, VmError> {
+        let args = args.as_mut();
         let function = chunk.functions.get(function_id).ok_or_else(|| VmError {
             ip,
             message: format!("function number {} does not exist", function_id),
             span: self.current_span.clone(),
-            function: self.current_function.clone(),
+            function: self.current_function.as_deref().map(str::to_owned),
             throw_value: None,
         })?;
         // Bounded Web calls keep their frame-entry deadline check. Methods,
@@ -4173,9 +4390,19 @@ impl Vm {
             && self.execution_budget.is_none()
             && this_value.is_none()
             && args.len() >= function.params.len()
-            && function.chunk.code.len() <= 5
         {
-            if let Some(value) = Self::scalar_leaf(function, &args, captures) {
+            let result =
+                if matches!(args.first(), Some(Value::Str(_))) && function.chunk.code.len() >= 5 {
+                    Self::text_leaf(function, args)
+                } else if function.chunk.code.len() <= 5 {
+                    Self::scalar_leaf(function, args, captures)
+                } else if captures.is_none() {
+                    self.integer_function(function, args)
+                } else {
+                    None
+                };
+            if let Some(value) = result {
+                args.fill_with(|| Value::Empty);
                 return Ok(value);
             }
         }
@@ -5937,6 +6164,24 @@ impl Vm {
         }
     }
 
+    /// Return the Unicode scalar at the given character index, or empty for a miss.
+    #[inline]
+    fn string_code_at(receiver: &str, index: usize) -> Value {
+        if receiver.is_ascii() {
+            receiver
+                .as_bytes()
+                .get(index)
+                .map(|byte| Value::Int(*byte as i64))
+                .unwrap_or(Value::Empty)
+        } else {
+            receiver
+                .chars()
+                .nth(index)
+                .map(|ch| Value::Int(ch as i64))
+                .unwrap_or(Value::Empty)
+        }
+    }
+
     /// Calls the string method.
     fn call_string_method(&self, receiver: &str, name: &str, args: Vec<Value>) -> Value {
         match name {
@@ -5966,19 +6211,7 @@ impl Vm {
             }
             "char_code_at" => {
                 let index = args.first().map(Value::to_i64_lossy).unwrap_or(0).max(0) as usize;
-                if receiver.is_ascii() {
-                    receiver
-                        .as_bytes()
-                        .get(index)
-                        .map(|byte| Value::Int(*byte as i64))
-                        .unwrap_or(Value::Empty)
-                } else {
-                    receiver
-                        .chars()
-                        .nth(index)
-                        .map(|ch| Value::Int(ch as i64))
-                        .unwrap_or(Value::Empty)
-                }
+                Self::string_code_at(receiver, index)
             }
             "parse_json" => system::parse_json_text(receiver),
             "parse_radix_int" => {
@@ -6577,6 +6810,11 @@ impl Vm {
             }
             "each" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
+                if let Some(result) =
+                    self.batch_transform(chunk, &callback, receiver, batch::Transform::Each)
+                {
+                    return Ok(result);
+                }
                 let current = Value::Array(receiver.clone());
                 let source = receiver.borrow().clone();
                 for (index, item) in source.into_iter().enumerate() {
@@ -6670,7 +6908,18 @@ impl Vm {
                 let filter = name == "filter";
                 if let Some(result) = self
                     .scalar_transform(chunk, &callback, receiver, filter)
-                    .or_else(|| self.batch_transform(chunk, &callback, receiver, filter))
+                    .or_else(|| {
+                        self.batch_transform(
+                            chunk,
+                            &callback,
+                            receiver,
+                            if filter {
+                                batch::Transform::Filter
+                            } else {
+                                batch::Transform::Map
+                            },
+                        )
+                    })
                 {
                     return Ok(result);
                 }
@@ -7855,7 +8104,7 @@ impl Vm {
         let chunk = Compiler::with_source_file(file.clone(), self.current_source_dir_path())
             .compile_returning_value(&statements)
             .map_err(|err| self.error(ip, format!("eval script compilation failed: {}", err)))?;
-        match self.execute_chunk(&chunk, None, Some(file), None)? {
+        match self.execute_chunk(&chunk, None, Some(file.into()), None)? {
             ExecSignal::Return(value) | ExecSignal::Exit(value) => Ok(value),
             ExecSignal::Throw(value) => Err(self.throw_error(ip, value)),
             ExecSignal::Done => Ok(Value::Empty),
@@ -8289,7 +8538,7 @@ impl Vm {
             vm.global_constants.insert(name);
         }
         let captures = snapshot.captures.map(Self::restore_task_captures);
-        let args = snapshot
+        let args: Vec<Value> = snapshot
             .args
             .into_iter()
             .map(|value| value.to_value())
@@ -8403,7 +8652,7 @@ impl Vm {
         match self.execute_chunk(
             chunk.as_ref(),
             None,
-            Some(format!("{}:{}", function_name, display_path)),
+            Some(format!("{}:{}", function_name, display_path).into()),
             Some(chunk.clone()),
         )? {
             ExecSignal::Return(value) => Ok(value),
@@ -8458,6 +8707,7 @@ impl Vm {
     }
 
     /// Reads the register.
+    #[inline(always)]
     fn read_register(
         registers: &[Value],
         register: Register,
@@ -8473,6 +8723,7 @@ impl Vm {
     }
 
     /// Moves an operand out of the frame and removes its diagnostic origin.
+    #[inline(always)]
     fn take_register(
         registers: &mut [Value],
         origins: &mut [Option<ValueOrigin>],
@@ -8493,6 +8744,7 @@ impl Vm {
     }
 
     /// Drops a consumed value and clears the corresponding diagnostic origin.
+    #[inline(always)]
     fn clear_register(
         registers: &mut [Value],
         origins: &mut [Option<ValueOrigin>],
@@ -8526,6 +8778,7 @@ impl Vm {
     }
 
     /// Reads the symbol name according to the symbol pool of the current chunk.
+    #[inline(always)]
     fn symbol_name(chunk: &Chunk, symbol: SymbolId, ip: usize) -> Result<&str, VmError> {
         chunk.symbols.name(symbol).ok_or_else(|| VmError {
             ip,
@@ -8537,6 +8790,7 @@ impl Vm {
     }
 
     /// Write register.
+    #[inline(always)]
     fn write_register(
         registers: &mut [Value],
         register: Register,
@@ -8557,11 +8811,13 @@ impl Vm {
     }
 
     /// Reads the register value source.
+    #[inline(always)]
     fn read_origin(origins: &[Option<ValueOrigin>], register: Register) -> Option<&ValueOrigin> {
         origins.get(register as usize).and_then(Option::as_ref)
     }
 
     /// Write register value source.
+    #[inline(always)]
     fn write_origin(
         origins: &mut [Option<ValueOrigin>],
         register: Register,
@@ -8590,6 +8846,7 @@ impl Vm {
     }
 
     /// Constructs an ordinary expression source using the current instruction position.
+    #[inline(always)]
     fn span_origin(&self, ip: usize) -> Option<ValueOrigin> {
         self.current_span.as_ref().map(|_| ValueOrigin {
             span: ip,
@@ -8599,6 +8856,7 @@ impl Vm {
     }
 
     /// Constructs a variable read source using the current instruction position.
+    #[inline(always)]
     fn variable_origin(&self, ip: usize, variable: SymbolId, missing: bool) -> Option<ValueOrigin> {
         self.current_span.as_ref().map(|_| ValueOrigin {
             span: ip,
@@ -8700,7 +8958,7 @@ impl Vm {
             ip,
             message: message.into(),
             span: self.current_span.clone(),
-            function: self.current_function.clone(),
+            function: self.current_function.as_deref().map(str::to_owned),
             throw_value: None,
         }
     }
@@ -8711,7 +8969,7 @@ impl Vm {
             ip,
             message: format!("Uncaught exception: {}", value.to_output_string()),
             span: self.current_span.clone(),
-            function: self.current_function.clone(),
+            function: self.current_function.as_deref().map(str::to_owned),
             throw_value: Some(value),
         }
     }
@@ -8722,7 +8980,7 @@ impl Vm {
             ip,
             message: message.into(),
             span: Some(span),
-            function: self.current_function.clone(),
+            function: self.current_function.as_deref().map(str::to_owned),
             throw_value: None,
         }
     }
@@ -9412,7 +9670,7 @@ mod tests {
         FunctionBindings {
             captures: None,
             params: &outer.params,
-            args: vec![Value::Null, Value::Int(42)],
+            args: &mut [Value::Null, Value::Int(42)],
             this_value: None,
         }
         .initialize(chunk, &mut locals);
@@ -9483,6 +9741,11 @@ mod tests {
             "arr = [2,5,3]; total = 6; for i in 70 { total += arr[(total + i) % 3] }; print json([total,i])",
             "arr = [1,2,3,4,5,6,7,8,9,0.5]; total = 0; for i in 10 { total += arr[i] }; print total",
             "fn calc(a,b) { b - a }; total = 0; for i in 15 { total = calc(total,i) }; print total",
+            "obj={a:1,b:2}; alias=obj; s=0; for i in 24 { obj.a=alias.a+i; if i%2==0 {alias.b=obj.a+1}; s+=alias.a-obj.b }; print json([s,obj,alias===obj])",
+            "obj={a:0}; for i in 12 { obj.a=obj.a+1; obj.b=i }; print json(obj)",
+            "obj={v:1}; rows=[obj,obj,obj,obj,obj,obj,obj,obj]; for row in rows {obj.v=row.v+1}; print json(obj)",
+            "fn rate(a,b) {let n=a*b; if n>15 {n-=7}; n+2}; s=0; for i in 19 {s+=rate(i,3)}; print s",
+            "fn adjust(x) {if x>8{return 0.5}; x+3}; obj={v:2}; for i in 12 {obj.v=obj.v+adjust(i)};print json(obj)",
             "calls = 0; fn step(a,b) { calls++; a+b }; s=0; for i in 20 { s=step(s,i) }; print json([calls,s])",
             "s = 'A'; for k,v in 16..2 step 2 { s += '京!' }; print json([k,v,s])",
             "r = []; for k,v in 16..2 step 2 { r.push({a:v, b:k+1}) }; print json([k,v,r])",
@@ -9717,6 +9980,126 @@ json(rows)
             value,
             Value::Str(r#"[{"a":2,"z":{"n":11},"b":"x"},{"a":3},{"q":null}]"#.into())
         );
+    }
+
+    /// Compare private numeric execution with bounded full frames, including
+    /// a rebound recursive target, argument ownership and delayed side effects.
+    #[test]
+    fn general_dispatch_matches_bounded_execution() {
+        let source = r#"
+fn sum(n) { if n<1 {return 0}; n+sum(n-1) }
+fn walk(n) {let s=0; let i=0; while i<n {if i%2==0 {s+=i} else {s-=1}; i++};s}
+fn label(s, suffix='!') {let t=s.trim().to_lowercase(); t+suffix}
+fn fail(x) {if x > 1 { throw x+1 }; x}
+fn count(rows) {
+    let n=0
+    let same=rows.each(fn(x){if x>1 {n+=x}})
+    [same===rows,n]
+}
+print json([sum(8),walk(20),label('  Ab京 '),label(' B ','?',3),count([0,1,2,3,4,5,6,7,8])])
+original=sum
+sum=fn(n){n*3}
+print original(3)
+try {fail(2)} catch e {print e}
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(
+                vm.run(&chunk).unwrap().trim(),
+                r#"[36,80,"ab京!","b?",[true,35]]93"#
+            );
+        }
+        let error = run_test_source_error("fn bad(n) { let k=n-2\n return n % k }\nbad(2)");
+        assert_eq!(error.function.as_deref(), Some("bad"));
+        assert_eq!(error.span.unwrap().line, 2);
+        assert!(error.message.contains("modulo by zero"));
+    }
+
+    /// Method chains must preserve Unicode expansion, aliases and first-class
+    /// methods. A string followed by a numeric method leaves the text fast path.
+    #[test]
+    fn text_calls_preserve_sources_and_dynamic_results() {
+        let source = r#"
+fn clean(s) {let x=s.trim_start().trim_end(); x.to_uppercase()}
+fn length(s) {s.trim().to_uppercase().len()}
+fn escaped(s) {s.trim().to_lowercase}
+fn digits(s) {s.len().len()}
+a='  Straße  '
+f=escaped(a)
+print json([clean(a),length(a),f(),a,clean('   '),digits('abcdefghijkl')])
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(
+                vm.run(&chunk).unwrap().trim(),
+                r#"["STRASSE",7,"straße","  Straße  ","",2]"#
+            );
+        }
+    }
+
+    /// Pure scans must observe actual text, binding changes and Unicode expansion.
+    /// A later impure replacement must execute once per record in the ordinary VM.
+    #[test]
+    fn record_text_reads_match_ordinary_calls() {
+        let source = r#"
+fn normalize(s) {let t=s.trim(); t.to_uppercase()}
+fn measure(rows) {
+    let count=0
+    for row in rows {
+        let label=normalize(row.sku)
+        count+=label.len()+label.char_code_at(0)
+    }
+    count
+}
+rows=[]
+for i in 12 {
+    if i%2==0 {rows.push({sku:' ß ',n:i})}
+    else {rows.push({n:i,sku:' 😀京 '})}
+}
+calls=0
+a=measure(rows)
+normalize=fn(s) {calls+=1; return 'X'}
+b=measure(rows)
+print json([a,b,calls,rows[0].sku])
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(vm.run(&chunk).unwrap().trim(), r#"[771594,1068,12," ß "]"#);
+        }
+    }
+
+    /// Neither field writes nor captured assignments may be committed twice
+    /// when a late input forces the ordinary interpreter to replay the prefix.
+    #[test]
+    fn field_and_each_replay_preserve_partial_writes() {
+        let chunk =
+            compile_test_entry("obj={v:1}\nfor i in 12 { obj.v=obj.v+1; obj.v=obj.v+11%(7-i) }");
+        let mut vm = Vm::new();
+        let error = vm.run(&chunk).unwrap_err();
+        assert!(error.message.contains("modulo by zero"));
+        let Some(Value::Object(obj)) = vm.get_global("obj") else {
+            panic!("missing object")
+        };
+        assert_eq!(
+            obj.get_cloned("v"),
+            Some(Value::Int(9 + (1..=7).map(|n| 11 % n).sum::<i64>()))
+        );
+        assert_eq!(run_test_source("fn count(rows) {let n=0; rows.each(fn(x){n+=x}); n}; count([1,2,3,4,5,6,7,8,'end'])"),Value::Str("36end".into()));
     }
 
     /// A failed speculative read must not publish the successful prefix twice.
@@ -12855,6 +13238,37 @@ for i in 0..10 step -2 {
         assert!(!cached_template.source_file.is_empty());
     }
 
+    /// A replacement with matching size and an old preserved modification time
+    /// must not execute cached code from the previous file at this path.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn compiled_file_cache_recognizes_replaced_entry() {
+        let project = fresh_temp_project("cache-replaced-entry");
+        let main = project.root.join("main.bt");
+        let new = project.root.join("candidate.bt");
+        let stamp = SystemTime::now() - Duration::from_secs(3600);
+        for (p, source) in [(&main, "return 1"), (&new, "return 2")] {
+            let mut file = fs::File::create(p).unwrap();
+            std::io::Write::write_all(&mut file, source.as_bytes()).unwrap();
+            file.set_modified(stamp).unwrap();
+        }
+        let (_, attributes) = disk_cache_key(&main, false).unwrap();
+        let expected = fs::metadata(&main).unwrap();
+        assert_eq!(attributes.modified, expected.modified().ok());
+        assert_eq!(attributes.len, expected.len());
+        let previous = compile_cached_file(&main, false).unwrap();
+        assert!(Rc::ptr_eq(
+            &previous,
+            &compile_cached_file(&main, false).unwrap()
+        ));
+        fs::rename(new, &main).unwrap();
+        let current = compile_cached_file(&main, false).unwrap();
+        let (_, value) = Vm::new().run_with_value_owned(current).unwrap();
+        assert_eq!(value, Value::Int(2));
+        fs::remove_file(&main).unwrap();
+        assert!(compile_cached_file(&main, false).is_err());
+    }
+
     /// Recent files must be content fingerprinted to avoid reusing old bytecode even if the mtime and length appear to be unchanged.
     #[test]
     fn compiled_file_cache_rechecks_recent_same_length_rewrite() {
@@ -12864,11 +13278,8 @@ for i in 0..10 step -2 {
         let main = project.root.join("main.bt");
         write_text(&main, "return 1");
 
-        let cache_path = compiled_file_cache_path(&main);
-        let cache_key = CompiledFileCacheKey {
-            path: cache_path.clone(),
-            allow_template: false,
-        };
+        let (cache_key, _) = disk_cache_key(&main, false).unwrap();
+        let cache_path = cache_key.path.clone();
         let (old_chunk, source_mode, source_fingerprint) =
             compile_file_to_chunk(&cache_path, &main, false)
                 .expect("old source code should be able to compile");

@@ -130,7 +130,10 @@ pub(super) fn run() -> Result<(), String> {
         );
     }
     replace_verified(&staged.path, &target)?;
-    println!("Updated BT {installed} to {version}: {}. New invocations use the updated version; this session keeps its original version.", target.display());
+    println!(
+        "Updated BT {installed} to {version}: {}. New invocations use the updated version; this session keeps its original version.",
+        target.display()
+    );
     Ok(())
 }
 
@@ -224,7 +227,11 @@ fn extract_binary(input: impl Read + Seek, output: &mut File, name: &str) -> Res
     let mut selected = None;
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        if entry.name() == name {
+        if entry
+            .name()
+            .map_err(|err| format!("Invalid update ZIP entry name: {err}"))?
+            == name
+        {
             if selected.is_some()
                 || !entry.is_file()
                 || entry.size() == 0
@@ -261,7 +268,7 @@ fn replace_verified(staged: &Path, target: &Path) -> Result<(), String> {
             Err(e) => {
                 return Err(format!(
                     "Close the previous BT session before updating again: {e}"
-                ))
+                ));
             }
         }
         // Windows allows renaming a running executable but forbids overwriting its mapped image.

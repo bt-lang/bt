@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bt-extension-sdk = { path = "../../crates/bt-extension-sdk", features = ["host-process"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [workspace]
 

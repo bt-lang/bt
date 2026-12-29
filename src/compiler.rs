@@ -91,8 +91,8 @@ enum AssignmentTarget {
     Property {
         /// The evaluated direct host object register.
         object: Register,
-        /// The evaluated attribute name or index register.
-        key: Register,
+        /// A borrowed constant or the register holding a computed index.
+        key: BinaryOperand,
     },
 }
 
@@ -1005,7 +1005,7 @@ impl Compiler {
                     Instruction::GetProperty {
                         dst: callee,
                         object: callee,
-                        key: method_name,
+                        key: BinaryOperand::Register(method_name),
                     },
                     expr,
                 );
@@ -1857,7 +1857,7 @@ impl Compiler {
                 Instruction::GetProperty {
                     dst: object,
                     object,
-                    key,
+                    key: BinaryOperand::Register(key),
                 },
                 key_expr,
             );
@@ -1907,7 +1907,7 @@ impl Compiler {
         function_compiler.compile_function_body(body)?;
         function_compiler.chunk.emit(Instruction::Halt);
         let function = FunctionChunk {
-            name: name.to_string(),
+            name: name.into(),
             params,
             chunk: Box::new(function_compiler.chunk),
         };
@@ -2267,7 +2267,13 @@ impl Compiler {
                 let object_items = &items[..items.len() - 1];
                 let key_expr = &items[items.len() - 1];
                 let object = self.compile_property_chain(object_items, target)?;
-                let key = self.compile_expr(key_expr)?;
+                // Literal keys need neither a temporary string nor a pinned register.
+                // Dynamic keys still run once before the right-hand side.
+                let key = match &key_expr.expr {
+                    Expr::Str(key) => BinaryOperand::Constant(self.chunk.add_constant(Value::Str(key.clone()))),
+                    Expr::Int(index) => BinaryOperand::Constant(self.chunk.add_constant(Value::Int(*index))),
+                    _ => BinaryOperand::Register(self.compile_expr(key_expr)?),
+                };
                 Ok(AssignmentTarget::Property { object, key })
             }
             _ => Err(Self::compile_error(

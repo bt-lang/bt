@@ -395,13 +395,16 @@ fn scan_entries(
         let entry = archive
             .by_index(index)
             .map_err(|err| BtError::Bundle(format!("Failed to read BTR ZIP entry: {}", err)))?;
+        let raw_name = entry
+            .name()
+            .map_err(|err| BtError::Bundle(format!("Invalid BTR ZIP entry name: {err}")))?;
         if entry.is_dir() {
             continue;
         }
         if entry.encrypted() {
             return Err(BtError::Bundle(format!(
                 "BTR does not support encrypted resources: {}",
-                entry.name()
+                raw_name
             )));
         }
         if !matches!(
@@ -410,7 +413,7 @@ fn scan_entries(
         ) {
             return Err(BtError::Bundle(format!(
                 "BTR resource `{}` uses an unsupported compression method",
-                entry.name()
+                raw_name
             )));
         }
         if entry
@@ -419,10 +422,9 @@ fn scan_entries(
         {
             return Err(BtError::Bundle(format!(
                 "BTR does not allow symbolic-link resources: {}",
-                entry.name()
+                raw_name
             )));
         }
-        let raw_name = entry.name().to_string();
         let name = normalize_entry_path(&raw_name)?;
         let folded = name.to_ascii_lowercase();
         if !folded_paths.insert(folded) {
@@ -446,7 +448,10 @@ fn scan_entries(
                 MAX_BTR_TOTAL_UNCOMPRESSED_BYTES
             )));
         }
-        if entries.insert(name.clone(), raw_name).is_some() {
+        if entries
+            .insert(name.clone(), raw_name.into_owned())
+            .is_some()
+        {
             return Err(BtError::Bundle(format!(
                 "BTR contains a duplicate resource: {}",
                 name

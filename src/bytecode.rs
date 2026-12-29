@@ -173,8 +173,8 @@ impl Chunk {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FunctionChunk {
-    /// Function name, anonymous function is an empty string.
-    pub name: String,
+    /// Shared diagnostic name. Anonymous functions use the empty string.
+    pub name: Arc<str>,
     /// Parameter definition.
     pub params: Vec<FunctionParam>,
     /// Function body bytecode.
@@ -301,7 +301,7 @@ pub struct SumTerm {
     pub factor: i64,
 }
 
-/// Right-hand operand of a binary operation.
+/// A binary operand or property key held in a register or the constant pool.
 #[derive(Debug, Clone, Copy)]
 pub enum BinaryOperand {
     /// A temporary consumed by the operation.
@@ -462,15 +462,15 @@ pub enum Instruction {
         dst: Register,
         /// Object register.
         object: Register,
-        /// Attribute name or subscript register.
-        key: Register,
+        /// A dynamic index or a borrowed literal key.
+        key: BinaryOperand,
     },
     /// Write attributes or subscripts.
     SetProperty {
         /// Object register.
         object: Register,
-        /// Attribute name or subscript register.
-        key: Register,
+        /// A dynamic index or a borrowed literal key.
+        key: BinaryOperand,
         /// New value register.
         value: Register,
     },

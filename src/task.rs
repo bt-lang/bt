@@ -99,8 +99,8 @@ pub(crate) struct TaskFunctionParamSnapshot {
 /// Snapshot of a function block that can be passed across threads.
 #[derive(Debug, Clone)]
 pub(crate) struct TaskFunctionChunkSnapshot {
-    /// Function name.
-    pub(crate) name: String,
+    /// Immutable diagnostic name shared with the originating bytecode.
+    pub(crate) name: Arc<str>,
     /// Parameter list.
     pub(crate) params: Vec<TaskFunctionParamSnapshot>,
     /// Function body bytecode snapshot.

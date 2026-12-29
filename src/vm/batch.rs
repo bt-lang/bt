@@ -10,6 +10,76 @@ use super::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Pure operations that can consume a temporary string without cloning it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum TextOp {
+    /// Remove leading and trailing Unicode whitespace.
+    Trim,
+    /// Remove leading whitespace.
+    Start,
+    /// Remove trailing whitespace.
+    End,
+    /// Convert to lowercase using Unicode semantics.
+    Lower,
+    /// Convert to uppercase using Unicode semantics.
+    Upper,
+    /// Count Unicode scalar values and finish the chain.
+    Len,
+}
+
+impl TextOp {
+    /// Resolve only known, side-effect-free methods with no supplied arguments.
+    #[inline]
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "trim" => Self::Trim,
+            "trim_start" => Self::Start,
+            "trim_end" => Self::End,
+            "to_lowercase" => Self::Lower,
+            "to_uppercase" => Self::Upper,
+            "len" => Self::Len,
+            _ => return None,
+        })
+    }
+
+    /// Reuse the temporary's allocation. Unicode case conversion can change
+    /// the number of bytes or characters and must use the full conversion.
+    #[inline]
+    pub(super) fn apply(self, value: &mut Value) -> Option<()> {
+        let Value::Str(s) = value else { return None };
+        match self {
+            Self::Trim | Self::Start | Self::End => {
+                if self != Self::Start {
+                    s.truncate(s.trim_end().len());
+                }
+                if self != Self::End {
+                    let start = s.len() - s.trim_start().len();
+                    if start > 0 {
+                        s.drain(..start);
+                    }
+                }
+            }
+            Self::Lower if s.is_ascii() => s.make_ascii_lowercase(),
+            Self::Upper if s.is_ascii() => s.make_ascii_uppercase(),
+            Self::Lower => *s = s.to_lowercase(),
+            Self::Upper => *s = s.to_uppercase(),
+            Self::Len => *value = Value::Int(s.chars().count() as i64),
+        }
+        Some(())
+    }
+}
+
+/// Select output storage without allocating a result array for each().
+#[derive(Clone, Copy)]
+pub(super) enum Transform {
+    /// Return the mapped values.
+    Map,
+    /// Preserve selected source values.
+    Filter,
+    /// Return the original array after committing captured writes.
+    Each,
+}
+
 /// The same symbol may be read repeatedly but only needs one frame lookup.
 struct Batch<'a> {
     /// Owner of the immutable constants and instructions.
@@ -30,6 +100,8 @@ struct Batch<'a> {
     reset: Vec<usize>,
     /// Last successful position of each field, verified on every row.
     positions: Vec<usize>,
+    /// Pure global string functions resolved for this invocation alone.
+    functions: Vec<(SymbolId, TextChain)>,
 }
 
 /// A prepared batch can only observe ordinary scalar values or strings.
@@ -58,12 +130,14 @@ impl<'a> Batch<'a> {
         }
         let mut vars = vec![None; len];
         let mut reset = Vec::new();
+        let mut functions = Vec::new();
         let mut seen = vec![false; len];
         let mut cells = Vec::new();
         for (offset, op) in chunk.code.get(range.clone())?.iter().enumerate() {
             let (symbol, write) = match op {
                 LoadGlobal { symbol, .. } => (*symbol, false),
                 StoreMove { symbol, .. }
+                | StoreGlobal { symbol, .. }
                 | AddAssign { symbol, .. }
                 | StepBinding { symbol, .. } => (*symbol, true),
                 Jump { target }
@@ -109,6 +183,9 @@ impl<'a> Batch<'a> {
                 return None;
             }
             if std::mem::replace(&mut seen[i], true) {
+                if write && functions.iter().any(|(id, _)| *id == symbol) {
+                    return None;
+                }
                 continue;
             }
             vars[i] = if private {
@@ -129,6 +206,18 @@ impl<'a> Batch<'a> {
                 }
             } else {
                 match vm.globals.get(name) {
+                    Some(
+                        v @ (Value::Function(_) | Value::BoundFunction(..) | Value::Closure(..)),
+                    ) if !write && vm.execution_budget.is_none() => {
+                        // Resolve the defining file even when an include reuses a function ID.
+                        let owner = vm
+                            .global_function_chunks
+                            .get(name)
+                            .map_or(chunk, |o| o.as_ref());
+                        let (target, _) = vm.batch_target(owner, v)?;
+                        functions.push((symbol, TextChain::compile(target)?));
+                        None
+                    }
                     Some(v) => Some(primitive(v)?),
                     None if name == "int" => Some(Value::NativeFunction(name.to_owned())),
                     None => None,
@@ -145,6 +234,7 @@ impl<'a> Batch<'a> {
             dirty: vec![false; len],
             reset,
             positions: vec![0; range.len()],
+            functions,
         })
     }
 
@@ -154,16 +244,27 @@ impl<'a> Batch<'a> {
     fn binary(op: &TokenKind, a: &Value, b: &Value) -> Option<Value> {
         use TokenKind::*;
         match (op, a, b) {
-            (Plus, Value::Int(x), Value::Int(y)) => Some(Value::Int(x.checked_add(*y)?)),
-            (Minus, Value::Int(x), Value::Int(y)) => Some(Value::Int(x.checked_sub(*y)?)),
-            (Multiply, Value::Int(x), Value::Int(y)) => Some(Value::Int(x.checked_mul(*y)?)),
-            (Modulo, Value::Int(x), Value::Int(y)) => Some(Value::Int(x.checked_rem(*y)?)),
+            (Divide, Value::Int(x), Value::Int(y)) if *y != 0 => {
+                Some(Value::Float(*x as f64 / *y as f64))
+            }
+            (_, Value::Int(x), Value::Int(y)) => Vm::integer_binary(op, *x, *y),
+            (Plus | Minus | Multiply | Divide | Modulo, _, _) => {
+                let (x, y) = match (a, b) {
+                    (Value::Float(x), Value::Int(y)) => (*x, *y as f64),
+                    (Value::Int(x), Value::Float(y)) => (*x as f64, *y),
+                    (Value::Float(x), Value::Float(y)) => (*x, *y),
+                    _ => return None,
+                };
+                Some(Value::Float(match op {
+                    Plus => x + y,
+                    Minus => x - y,
+                    Multiply => x * y,
+                    Divide if y != 0.0 => x / y,
+                    Modulo if y != 0.0 => x % y,
+                    _ => return None,
+                }))
+            }
             (
-                Plus | Minus | Multiply | Divide | Modulo,
-                Value::Float(_) | Value::Int(_),
-                Value::Float(_) | Value::Int(_),
-            )
-            | (
                 Equal | NotEqual | StrictEqual | StrictNotEqual | Less | LessEqual | Greater
                 | GreaterEqual,
                 _,
@@ -207,10 +308,12 @@ impl<'a> Batch<'a> {
                             primitive(item)?
                         }
                     } else {
-                        let value = self.vars[symbol as usize].as_ref()?;
-                        // A validated int binding and a direct field argument can
-                        // consume the source string without allocating either name.
-                        if matches!(value,Value::NativeFunction(name) if name=="int") {
+                        let value = self.vars[symbol as usize].as_ref();
+                        // A direct field argument can be read into the result slot. No
+                        // function name or intermediate argument vector needs cloning.
+                        if value.is_none()
+                            || matches!(value, Some(Value::NativeFunction(name)) if name=="int")
+                        {
                             if let (
                                 Value::Object(obj),
                                 [LoadGlobal {
@@ -237,10 +340,75 @@ impl<'a> Batch<'a> {
                                     if let Some(b) = budget {
                                         b.check().ok()?;
                                     }
-                                    regs[dst as usize] =
-                                        Value::Int(obj.converted_integer_field(name, hint)?);
+                                    regs[dst as usize] = if value.is_some() {
+                                        Value::Int(obj.converted_integer_field(name, hint)?)
+                                    } else {
+                                        let (_, chain) =
+                                            self.functions.iter().find(|(id, _)| *id == symbol)?;
+                                        let text = obj.scalar_field(name, hint)?;
+                                        if !matches!(text, Value::Str(_)) {
+                                            return None;
+                                        }
+                                        chain.eval(text)?
+                                    };
                                     ip += 3;
                                     continue;
+                                }
+                            }
+                        }
+                        let value = value?;
+                        // A length or code point read does not retain the receiver.
+                        // Borrow the slot directly instead of copying the entire string.
+                        if let Value::Str(text) = value {
+                            if let [GetConstProperty { object, key }, tail @ ..] =
+                                &code[ip..self.end]
+                            {
+                                if *object == dst {
+                                    let Value::Str(name) = &constants[*key as usize] else {
+                                        return None;
+                                    };
+                                    let result = match (name.as_str(), tail) {
+                                        (
+                                            "len",
+                                            [Call {
+                                                dst: out,
+                                                callee,
+                                                args,
+                                            }, ..],
+                                        ) if *out == dst && *callee == dst && args.is_empty() => {
+                                            Some((Value::Int(text.chars().count() as i64), 2))
+                                        }
+                                        (
+                                            "char_code_at",
+                                            [LoadConst { dst: arg, constant }, Call {
+                                                dst: out,
+                                                callee,
+                                                args,
+                                            }, ..],
+                                        ) if *out == dst
+                                            && *callee == dst
+                                            && *arg != dst
+                                            && args.as_slice() == [*arg] =>
+                                        {
+                                            let Value::Int(index) = constants[*constant as usize]
+                                            else {
+                                                return None;
+                                            };
+                                            Some((
+                                                Vm::string_code_at(text, index.max(0) as usize),
+                                                3,
+                                            ))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some((v, consumed)) = result {
+                                        if let Some(b) = budget {
+                                            b.check().ok()?;
+                                        }
+                                        regs[dst as usize] = v;
+                                        ip += consumed;
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -275,23 +443,7 @@ impl<'a> Batch<'a> {
                     let Value::Str(name) = &constants[key as usize] else {
                         return None;
                     };
-                    let Value::Str(s) = &mut regs[object as usize] else {
-                        return None;
-                    };
-                    match name.as_str() {
-                        "trim" => {
-                            let start = s.len() - s.trim_start().len();
-                            s.truncate(s.trim_end().len());
-                            if start > 0 {
-                                s.drain(..start.min(s.len()));
-                            }
-                        }
-                        "to_lowercase" if s.is_ascii() => s.make_ascii_lowercase(),
-                        "to_uppercase" if s.is_ascii() => s.make_ascii_uppercase(),
-                        "to_lowercase" => *s = s.to_lowercase(),
-                        "to_uppercase" => *s = s.to_uppercase(),
-                        _ => return None,
-                    }
+                    TextOp::parse(name)?.apply(&mut regs[object as usize])?;
                 }
                 Call {
                     dst,
@@ -316,8 +468,13 @@ impl<'a> Batch<'a> {
                     };
                     regs[lhs as usize] = Self::binary(op, &regs[lhs as usize], right)?;
                 }
-                StoreMove { symbol, src } => {
-                    let v = std::mem::replace(&mut regs[src as usize], Value::Empty);
+                StoreMove { symbol, src } | StoreGlobal { symbol, src } => {
+                    let slot = &mut regs[src as usize];
+                    let v = if matches!(op, StoreMove { .. }) {
+                        std::mem::replace(slot, Value::Empty)
+                    } else {
+                        primitive(slot)?
+                    };
                     if matches!(v, Value::NativeFunction(_)) {
                         return None;
                     }
@@ -364,7 +521,87 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// A validated string pipeline can be reused for an entire record scan.
+/// The fixed limit also bounds speculation on user-defined functions.
+pub(super) struct TextChain {
+    /// Only the last operation may change the result type.
+    ops: [TextOp; 16],
+    /// Number of initialized operations.
+    len: usize,
+}
+
+impl TextChain {
+    /// Validate the complete function before consuming any arguments. Only
+    /// consecutive local stores and loads can be omitted without observable writes.
+    pub(super) fn compile(function: &super::FunctionChunk) -> Option<Self> {
+        use Instruction::*;
+        let [param] = function.params.as_slice() else {
+            return None;
+        };
+        let chunk = &function.chunk;
+        let [LoadGlobal { dst, symbol }, body @ .., Return { src }, Halt] = chunk.code.as_slice()
+        else {
+            return None;
+        };
+        if param.symbol != *symbol || dst != src || body.len() > 32 {
+            return None;
+        }
+        let mut chain = [TextOp::Trim; 16];
+        let mut n = 0;
+        let mut code = body;
+        while !code.is_empty() {
+            code = match code {
+                [GetConstProperty { object, key }, Call {
+                    dst: out,
+                    callee,
+                    args,
+                }, rest @ ..]
+                    if dst == object && object == callee && callee == out && args.is_empty() =>
+                {
+                    if n > 0 && chain[n - 1] == TextOp::Len {
+                        return None;
+                    }
+                    let Value::Str(name) = chunk.constants.get(*key as usize)? else {
+                        return None;
+                    };
+                    chain[n] = TextOp::parse(name)?;
+                    n += 1;
+                    rest
+                }
+                [StoreMove { symbol, src }, LoadGlobal {
+                    dst: out,
+                    symbol: read,
+                }, rest @ ..]
+                    if src == dst && out == dst && read == symbol && chunk.is_local(*symbol) =>
+                {
+                    rest
+                }
+                _ => return None,
+            };
+        }
+        Some(Self { ops: chain, len: n })
+    }
+
+    /// Apply a validated pipeline to an owned temporary, preserving the source.
+    pub(super) fn eval(&self, mut value: Value) -> Option<Value> {
+        for op in &self.ops[..self.len] {
+            op.apply(&mut value)?;
+        }
+        Some(value)
+    }
+}
+
 impl Vm {
+    /// Transfer a string only after validation, keeping fallback arguments intact.
+    pub(super) fn text_leaf(function: &super::FunctionChunk, args: &mut [Value]) -> Option<Value> {
+        let chain = TextChain::compile(function)?;
+        let value = args.first_mut()?;
+        if !matches!(value, Value::Str(_)) {
+            return None;
+        }
+        chain.eval(std::mem::replace(value, Value::Empty))
+    }
+
     /// Resolve a script callback in its defining chunk, including included files.
     fn batch_target<'a>(
         &self,
@@ -388,10 +625,10 @@ impl Vm {
         &self,
         chunk: &Chunk,
         callback: &Value,
-        source: &RefCell<Vec<Value>>,
-        filter: bool,
+        receiver: &Rc<RefCell<Vec<Value>>>,
+        transform: Transform,
     ) -> Option<Value> {
-        let source = source.try_borrow().ok()?;
+        let source = receiver.try_borrow().ok()?;
         if source.len() < 8 {
             return None;
         }
@@ -412,7 +649,11 @@ impl Vm {
             None,
             Some(captures),
         )?;
-        let mut output = Vec::with_capacity(if filter { 0 } else { source.len() });
+        let mut output = Vec::with_capacity(if matches!(transform, Transform::Map) {
+            source.len()
+        } else {
+            0
+        });
         let budget = self.execution_budget.as_deref();
         for item in source.iter() {
             if let Some(b) = budget {
@@ -423,10 +664,10 @@ impl Vm {
             if matches!(result, Value::NativeFunction(_)) {
                 return None;
             }
-            if !filter {
-                output.push(result);
-            } else if result.is_truthy() {
-                output.push(item.clone());
+            match transform {
+                Transform::Map => output.push(result),
+                Transform::Filter if result.is_truthy() => output.push(item.clone()),
+                _ => (),
             }
         }
         for (i, cell) in captures.iter().enumerate() {
@@ -436,7 +677,10 @@ impl Vm {
                 }
             }
         }
-        Some(Value::Array(Rc::new(RefCell::new(output))))
+        Some(Value::Array(match transform {
+            Transform::Each => receiver.clone(),
+            _ => Rc::new(RefCell::new(output)),
+        }))
     }
 
     /// Reduce integer inputs with a two-parameter arithmetic leaf in argument order.
