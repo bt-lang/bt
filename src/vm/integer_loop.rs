@@ -806,7 +806,11 @@ impl Vm {
             return None;
         }
         let mut plan = Plan::new(self, chunk, locals);
-        plan.scan(&array.try_borrow().ok()?, *row, body, *jump_to_end)?;
+        let items = array.try_borrow().ok()?;
+        if plan.scan(&items, *row, body, *jump_to_end).is_none() {
+            let writes = self.batch_scan(chunk, locals, &items, *row, ip + 3, end - 1)?;
+            return Some((end, writes));
+        }
         Some((end, plan.writes()))
     }
 

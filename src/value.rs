@@ -146,12 +146,19 @@ pub struct BtObject {
     fields: RefCell<ObjectFields>,
 }
 
-/// Only distinct keys and integer fields qualify for inline storage. Wider and
-/// heterogeneous objects keep their ordinary insertion-ordered representation.
+/// Shared keys avoid a hash table per record. General object operations
+/// promote compact storage to an ordinary insertion-ordered map on demand.
 #[derive(Debug)]
 enum ObjectFields {
     /// General representation used by the standard library and mutation APIs.
     Map(IndexMap<String, Value>),
+    /// Small decoded JSON objects share sorted keys within one array.
+    Record {
+        /// Sorted, distinct names in the decoder's observable key order.
+        keys: Rc<[String]>,
+        /// Values belong exclusively to this object.
+        values: Vec<Value>,
+    },
     /// Keys are shared between rows, while values and identity are per object.
     Integers {
         /// The actual number and order of fields, without unused inline slots.
@@ -164,7 +171,9 @@ enum ObjectFields {
 impl ObjectFields {
     /// Expand once on the first general map operation, retaining insertion order.
     fn expand(&mut self) -> &mut IndexMap<String, Value> {
-        if let Self::Integers { keys, values } = self {
+        if let Self::Record { keys, values } = self {
+            *self = Self::Map(keys.iter().cloned().zip(std::mem::take(values)).collect());
+        } else if let Self::Integers { keys, values } = self {
             let mut fields = IndexMap::with_capacity(keys.len());
             for (key, value) in keys.iter().zip(values.iter()) {
                 fields.insert(key.clone(), Value::Int(*value));
@@ -187,7 +196,7 @@ impl BtObject {
     /// Borrow an ordered view for consumers that need the entire map.
     pub(crate) fn borrow(&self) -> Ref<'_, IndexMap<String, Value>> {
         let mut fields = self.fields.borrow();
-        if matches!(*fields, ObjectFields::Integers { .. }) {
+        if !matches!(*fields, ObjectFields::Map(_)) {
             drop(fields);
             self.fields.borrow_mut().expand();
             fields = self.fields.borrow();
@@ -208,7 +217,7 @@ impl BtObject {
     pub(crate) fn len(&self) -> usize {
         match &*self.fields.borrow() {
             ObjectFields::Map(map) => map.len(),
-            ObjectFields::Integers { keys, .. } => keys.len(),
+            ObjectFields::Record { keys, .. } | ObjectFields::Integers { keys, .. } => keys.len(),
         }
     }
 
@@ -216,7 +225,9 @@ impl BtObject {
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         match &*self.fields.borrow() {
             ObjectFields::Map(map) => map.contains_key(key),
-            ObjectFields::Integers { keys, .. } => keys.iter().any(|name| name == key),
+            ObjectFields::Record { keys, .. } | ObjectFields::Integers { keys, .. } => {
+                keys.iter().any(|name| name == key)
+            }
         }
     }
 
@@ -224,6 +235,10 @@ impl BtObject {
     pub(crate) fn get_cloned(&self, key: &str) -> Option<Value> {
         match &*self.fields.borrow() {
             ObjectFields::Map(map) => map.get(key).cloned(),
+            ObjectFields::Record { keys, values } => {
+                let i = keys.iter().position(|name| name == key)?;
+                Some(values[i].clone())
+            }
             ObjectFields::Integers { keys, values } => {
                 let i = keys.iter().position(|name| name == key)?;
                 Some(Value::Int(values[i]))
@@ -231,31 +246,75 @@ impl BtObject {
         }
     }
 
-    /// Read a numeric slot for a scan. A different field order or a prior mutation
-    /// invalidates the position hint, never the semantics of the property read.
+    /// Read a scalar field without binding a method or cloning a reference.
+    #[inline]
+    pub(crate) fn scalar_field(&self, key: &str, index: &mut usize) -> Option<Value> {
+        let fields = self.fields.try_borrow().ok()?;
+        if let ObjectFields::Integers { keys, values } = &*fields {
+            return Some(Value::Int(values[Self::position(keys, key, index)?]));
+        }
+        match fields.value_at(key, index)? {
+            Value::Str(s) => Some(Value::Str(s.clone())),
+            other => other.copy_scalar(),
+        }
+    }
+
+    /// Convert a borrowed scalar directly for int(row.field). Missing fields
+    /// and object methods still require the ordinary property resolution path.
+    #[inline]
+    pub(crate) fn converted_integer_field(&self, key: &str, index: &mut usize) -> Option<i64> {
+        let fields = self.fields.try_borrow().ok()?;
+        if let ObjectFields::Integers { keys, values } = &*fields {
+            return Some(values[Self::position(keys, key, index)?]);
+        }
+        match fields.value_at(key, index)? {
+            value @ (Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Empty) => Some(value.to_i64_lossy()),
+            _ => None,
+        }
+    }
+
+    /// Read a numeric slot, checking the key on every hit even across layout changes.
     pub(crate) fn integer_field(&self, key: &str, index: &mut usize) -> Option<i64> {
-        match &*self.fields.try_borrow().ok()? {
-            ObjectFields::Integers { keys, values } => {
-                if !keys.get(*index).is_some_and(|name| name == key) {
-                    *index = keys.iter().position(|name| name == key)?;
+        let fields = self.fields.try_borrow().ok()?;
+        if let ObjectFields::Integers { keys, values } = &*fields {
+            return Some(values[Self::position(keys, key, index)?]);
+        }
+        match fields.value_at(key, index)? {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Revalidate the hint before indexing a compact record.
+    #[inline]
+    fn position(keys: &[String], key: &str, index: &mut usize) -> Option<usize> {
+        if !keys.get(*index).is_some_and(|name| name == key) {
+            *index = keys.iter().position(|name| name == key)?;
+        }
+        Some(*index)
+    }
+}
+
+impl ObjectFields {
+    /// Locate a boxed value in either decoded or expanded storage.
+    #[inline]
+    fn value_at(&self, key: &str, index: &mut usize) -> Option<&Value> {
+        match self {
+            Self::Record { keys, values } => values.get(BtObject::position(keys, key, index)?),
+            Self::Map(map) => match map.get_index(*index) {
+                Some((name, value)) if name == key => Some(value),
+                _ => {
+                    let (i, _, value) = map.get_full(key)?;
+                    *index = i;
+                    Some(value)
                 }
-                Some(values[*index])
-            }
-            ObjectFields::Map(map) => {
-                let value = match map.get_index(*index) {
-                    Some((name, value)) if name == key => value,
-                    _ => {
-                        let (i, _, value) = map.get_full(key)?;
-                        *index = i;
-                        value
-                    }
-                };
-                if let Value::Int(n) = value {
-                    Some(*n)
-                } else {
-                    None
-                }
-            }
+            },
+            Self::Integers { .. } => None,
         }
     }
 }
@@ -556,6 +615,14 @@ impl Value {
     /// Create an ordinary object with shared identity and ordered fields.
     pub fn object(fields: IndexMap<String, Value>) -> Self {
         Self::Object(Rc::new(BtObject::new(fields)))
+    }
+
+    /// Build an independently mutable record from a JSON array's shared keys.
+    pub(crate) fn decoded_record(keys: Rc<[String]>, values: Vec<Value>) -> Self {
+        debug_assert_eq!(keys.len(), values.len());
+        Self::Object(Rc::new(BtObject {
+            fields: RefCell::new(ObjectFields::Record { keys, values }),
+        }))
     }
 
     /// Construct a fresh row with the validated, shared keys of a numeric loop.
@@ -913,84 +980,105 @@ impl Value {
         }
     }
 
-    /// Serializes values to standard JSON text.
-    ///
-    /// This path is specially used for `json()`, object/array `to_string()` and file writing; string value and object key
-    /// All are handed over to `serde_json` for escaping to ensure that the output is always in the standard JSON form of `"key":"value"`.
+    /// Serialize a tree into a single buffer, retaining BT's display format for numbers.
     pub fn to_json_string(&self) -> String {
+        let capacity = match self {
+            Value::Array(items) => items.borrow().len().saturating_mul(8),
+            Value::Object(fields) => fields.len().saturating_mul(16),
+            Value::Str(text) => text.len(),
+            _ => 16,
+        };
+        let mut output = String::with_capacity(capacity.saturating_add(2));
+        self.append_json(&mut output);
+        output
+    }
+
+    /// Copy safe UTF-8 directly and use serde_json for strings that require escaping.
+    fn append_quoted(output: &mut String, text: &str) {
+        if text.bytes().any(|b| b < 32 || matches!(b, b'"' | b'\\')) {
+            output.push_str(&serde_json::to_string(text).expect("JSON string serialization"));
+        } else {
+            output.push('"');
+            output.push_str(text);
+            output.push('"');
+        }
+    }
+
+    /// Write recursively without allocating a separate string per child or key.
+    fn append_json(&self, output: &mut String) {
+        use std::fmt::Write;
         match self {
-            Value::Null => "null".to_string(),
-            Value::Empty => "null".to_string(),
-            Value::Int(value) => value.to_string(),
-            Value::Float(value) => {
-                if value.is_finite() {
-                    value.to_string()
-                } else {
-                    "null".to_string()
-                }
-            }
-            Value::Bool(value) => value.to_string(),
-            Value::Str(value) => {
-                serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-            }
-            Value::Bytes(value) => value.to_json_string(),
+            Value::Null | Value::Empty => output.push_str("null"),
+            Value::Int(n) => write!(output, "{n}").unwrap(),
+            Value::Float(n) if n.is_finite() => write!(output, "{n}").unwrap(),
+            Value::Float(_) => output.push_str("null"),
+            Value::Bool(b) => output.push_str(if *b { "true" } else { "false" }),
+            Value::Str(s) => Self::append_quoted(output, s),
+            Value::Bytes(bytes) => output.push_str(&bytes.to_json_string()),
             #[cfg(feature = "ffi")]
-            Value::Ffi(_) => "null".to_string(),
-            Value::Array(values) => {
-                let values = values.borrow();
-                let mut text = String::with_capacity(values.len().saturating_mul(8) + 2);
-                text.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index > 0 {
-                        text.push(',');
+            Value::Ffi(_) => output.push_str("null"),
+            Value::Array(items) => {
+                output.push('[');
+                for (i, item) in items.borrow().iter().enumerate() {
+                    if i != 0 {
+                        output.push(',');
                     }
-                    text.push_str(&value.to_json_string());
+                    item.append_json(output);
                 }
-                text.push(']');
-                text
+                output.push(']');
             }
-            Value::Object(values) => {
-                let values = values.borrow();
-                let mut text = String::with_capacity(values.len().saturating_mul(16) + 2);
-                text.push('{');
-                for (index, (key, value)) in values.iter().enumerate() {
-                    if index > 0 {
-                        text.push(',');
+            Value::Object(fields) => {
+                output.push('{');
+                match &*fields.fields.borrow() {
+                    ObjectFields::Map(map) => {
+                        for (i, (key, item)) in map.iter().enumerate() {
+                            if i != 0 {
+                                output.push(',');
+                            }
+                            Self::append_quoted(output, key);
+                            output.push(':');
+                            item.append_json(output);
+                        }
                     }
-                    text.push_str(
-                        &serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()),
-                    );
-                    text.push(':');
-                    text.push_str(&value.to_json_string());
+                    ObjectFields::Record { keys, values } => {
+                        for (i, (key, item)) in keys.iter().zip(values).enumerate() {
+                            if i != 0 {
+                                output.push(',');
+                            }
+                            Self::append_quoted(output, key);
+                            output.push(':');
+                            item.append_json(output);
+                        }
+                    }
+                    ObjectFields::Integers { keys, values } => {
+                        for (i, key) in keys.iter().enumerate() {
+                            if i != 0 {
+                                output.push(',');
+                            }
+                            Self::append_quoted(output, key);
+                            write!(output, ":{}", values[i]).unwrap();
+                        }
+                    }
                 }
-                text.push('}');
-                text
+                output.push('}');
             }
             Value::Instance(instance) => {
-                let instance = instance.borrow();
-                let mut text = String::with_capacity(instance.members.len().saturating_mul(16) + 2);
-                text.push('{');
+                output.push('{');
                 let mut wrote = false;
-                for (key, member) in instance.members.iter() {
-                    if !member.is_public {
-                        continue;
+                for (key, member) in &instance.borrow().members {
+                    if member.is_public {
+                        if wrote {
+                            output.push(',');
+                        }
+                        wrote = true;
+                        Self::append_quoted(output, key);
+                        output.push(':');
+                        member.value.append_json(output);
                     }
-                    if wrote {
-                        text.push(',');
-                    }
-                    wrote = true;
-                    text.push_str(
-                        &serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()),
-                    );
-                    text.push(':');
-                    text.push_str(&member.value.to_json_string());
                 }
-                text.push('}');
-                text
+                output.push('}');
             }
-            other => {
-                serde_json::to_string(&other.to_string()).unwrap_or_else(|_| "\"\"".to_string())
-            }
+            other => Self::append_quoted(output, &other.to_string()),
         }
     }
 

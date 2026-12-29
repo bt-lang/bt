@@ -3,6 +3,7 @@
 //! Executes compiled chunks with register values, local slots, closure cells, and synchronous library dispatch.
 //! Web request frames add cooperative deadlines; ordinary CLI and desktop frames use the unchecked instruction loop.
 
+mod batch;
 mod integer_loop;
 
 use crate::bytecode::{
@@ -764,7 +765,7 @@ fn cached_compiled_chunk(
 ) -> Option<Rc<Chunk>> {
     COMPILED_FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let Some(cached) = cache.get(cache_key) else {
+        let Some((index, _, cached)) = cache.get_full(cache_key) else {
             update_cache_metrics(|metrics| metrics.compiled_file_misses += 1);
             return None;
         };
@@ -789,11 +790,12 @@ fn cached_compiled_chunk(
                 return None;
             }
         }
-        let cached = cache
-            .shift_remove(cache_key)
-            .expect("Compile cache entries confirmed to exist should be removable");
+        // Keep the most recent file at the back without cloning its path on every hit.
         let chunk = cached.chunk.clone();
-        cache.insert(cache_key.clone(), cached);
+        let last = cache.len() - 1;
+        if index != last {
+            cache.move_index(index, last);
+        }
         update_cache_metrics(|metrics| metrics.compiled_file_hits += 1);
         Some(chunk)
     })
@@ -6666,7 +6668,10 @@ impl Vm {
             "map" | "filter" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
                 let filter = name == "filter";
-                if let Some(result) = self.scalar_transform(chunk, &callback, receiver, filter) {
+                if let Some(result) = self
+                    .scalar_transform(chunk, &callback, receiver, filter)
+                    .or_else(|| self.batch_transform(chunk, &callback, receiver, filter))
+                {
                     return Ok(result);
                 }
                 let current = Value::Array(receiver.clone());
@@ -6692,6 +6697,9 @@ impl Vm {
             }
             "reduce" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
+                if let Some(value) = self.batch_reduce(chunk, &callback, receiver, args.get(1)) {
+                    return Ok(value);
+                }
                 let source = receiver.borrow().clone();
                 if source.is_empty() && args.len() <= 1 {
                     return Err(
@@ -9574,6 +9582,141 @@ json([seen])
         let error = run_test_source_error("a = [1,2,3,4,5,6,7,8,0]\na.map(x -> 1 % x)");
         assert!(error.message.contains("modulo by zero"));
         assert_eq!(error.span.unwrap().line, 2);
+    }
+
+    /// Short record loops and callbacks must preserve order, types, identity and charges.
+    #[test]
+    fn batch_records_and_closures_match_bounded_frames() {
+        let source = r#"
+rows = []
+for i in 12 {
+    if i % 2 == 0 { rows.push({price:i+10,qty:'3',paid:true,note:' A ',fee:null}) }
+    else { rows.push({note:' B ',qty:'2',fee:1,paid:true,price:i+10}) }
+}
+total = 0
+mass = 0.0
+for r in rows {
+    if r.paid {
+        amount = int(r.qty) * r.price
+        if r.fee !== null { amount -= r.fee }
+        total += amount
+        mass += r.price * 0.25
+        label = r.note.trim().to_lowercase()
+    }
+}
+fn bill(items,threshold,charge) {
+    let keep = fn(x) { x.paid && x.price >= threshold }
+    let price = fn(x) {
+        let subtotal = x.price * int(x.qty)
+        if x.fee !== null { subtotal -= x.fee }
+        subtotal + charge
+    }
+    let amounts = items.filter(keep).map(price)
+    amounts.reduce(fn(a,b){a+b},0)
+}
+println json([total,mass,label,r===rows[11],bill(rows,12,5)])
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            let output = vm.run(&chunk).unwrap();
+            assert_eq!(output.trim(), r#"[456,46.5,"b",true,455]"#);
+        }
+    }
+
+    /// Commit successful captures exactly once and discard the prefix on a late type change.
+    #[test]
+    fn batch_callbacks_commit_only_complete_traversals() {
+        let (output, _) = run_test_source_with_output(
+            r#"
+fn tally(items,limit) {
+    let balance = 0
+    let hits = 0
+    let update = fn(x) {
+        balance += x
+        if balance > limit { balance -= limit; hits++ }
+        balance + hits
+    }
+    let values = items.map(update)
+    [values, balance, hits, update(2)]
+}
+println json(tally([2,4,7,1,8,3,1,2,6,3], 9))
+fn check(items) {
+    let count = 0
+    let f = fn(x) { count++; x + 1 }
+    try { items.map(f) } catch error { }
+    count + 0
+}
+println json([check([2,1,2,3,4,6,8,9,'end',4])])
+"#,
+        );
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            ["[[2,6,5,6,6,9,10,4,10,5],1,4,7]", "[10]"]
+        );
+        let error =
+            run_test_source_error("a=[1,2,3,4,5,6,7,8,0]\na.map(fn(x) { let q = 20 % x; q + 2 })");
+        assert!(error.message.contains("modulo by zero"));
+        assert_eq!(error.span.unwrap().line, 2);
+    }
+
+    /// Respect a shadowed conversion, callback arity, reduction order and a mutating iterator.
+    #[test]
+    fn batch_guards_preserve_dynamic_behavior() {
+        let (output, _) = run_test_source_with_output(
+            r#"
+items = [1,2,3,4,5,6,7,8,9]
+fn apply(items,int) { items.map(x -> int(x)+2) }
+fn bump(x) { x+5 }
+a=apply(items,bump)
+b=items.reduce(fn(a,b){a-b})
+c=items.reduce(fn(a,b){b-a}, 50)
+d=items.map(fn(x,index){x+index})
+println json([a,b,c,d])
+a=[{n:1},{n:2},{n:3},{n:4},{n:5},{n:6},{n:7},{n:8},{n:9.5}]
+s=0
+for v in a { if v.n < 0 { ignored = 4 }; s+=v.n }
+copy = a
+for v in a { copy.clear(); s+=v.n }
+println json([s,has_env('ignored'),v.n,a.len()])
+a=['  foo  ','  ',' A ','\tB ','Ü','Σ','京','New YORK','😀']
+println json(a.map(x -> x.trim().to_lowercase()))
+"#,
+        );
+        assert_eq!(
+            output.lines().collect::<Vec<_>>(),
+            [
+                "[[8,9,10,11,12,13,14,15,16],-43,-45,[1,3,5,7,9,11,13,15,17]]",
+                "[91,false,9.5,0]",
+                r#"["foo","","a","b","ü","σ","京","new york","😀"]"#,
+            ]
+        );
+    }
+
+    /// Updating a decoded record through an alias must never change another row.
+    #[test]
+    fn batch_json_records_remain_independent_after_expansion() {
+        let value = run_test_source(
+            r#"
+rows = '[{"z":{"n":1},"a":2},{"a":3,"z":{"n":4}},{"q":null}]'.parse_json()
+alias = rows[0]
+alias.b = 'x'
+alias.z.n = 11
+assert(rows[0] === alias && rows[0] !== rows[1] && rows[1].z.n === 4)
+assert(rows[1].b === empty && rows[2].q === null && rows[2].a === empty)
+assert(alias.keys().join(',') == 'a,z,b')
+assert(rows[1].delete('z') && alias.z.n === 11)
+json(rows)
+"#,
+        );
+        assert_eq!(
+            value,
+            Value::Str(r#"[{"a":2,"z":{"n":11},"b":"x"},{"a":3},{"q":null}]"#.into())
+        );
     }
 
     /// A failed speculative read must not publish the successful prefix twice.

@@ -7,6 +7,9 @@
 use crate::value::Value;
 use indexmap::IndexMap;
 use regex::RegexBuilder;
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::thread;
@@ -173,11 +176,179 @@ pub fn format_radix(value: i64, radix: i64) -> String {
     }
 }
 
-/// Parses JSON string into BT values.
+/// Decode JSON directly into the VM, preserving null on malformed input.
 pub fn parse_json_text(text: &str) -> Value {
-    serde_json::from_str::<serde_json::Value>(text)
-        .map(from_json_value)
-        .unwrap_or(Value::Null)
+    match serde_json::from_str::<JsonInput>(text) {
+        Ok(value) => value.0,
+        // Delegate serde_json's private map tags to its own value decoder.
+        // A dollar sign in a key may itself have been Unicode-escaped.
+        Err(_) if text.contains('$') || text.contains("\\u0024") => {
+            serde_json::from_str::<serde_json::Value>(text)
+                .map(from_json_value)
+                .unwrap_or(Value::Null)
+        }
+        Err(_) => Value::Null,
+    }
+}
+
+/// Restrict direct deserialization to JSON input, not arbitrary VM values.
+struct JsonInput(Value);
+
+impl<'de> Deserialize<'de> for JsonInput {
+    /// Let serde_json retain control over syntax, numeric parsing and depth limits.
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(JsonVisitor { layout: None })
+    }
+}
+
+/// Build each array and object once without an intermediate JSON tree.
+struct JsonVisitor<'a> {
+    /// Each array retains at most one short layout during decoding.
+    layout: Option<&'a mut Option<Rc<[String]>>>,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonVisitor<'_> {
+    /// Pass the current array's layout only to its immediate elements.
+    type Value = JsonInput;
+
+    /// Preserve the decoder's recursion accounting for nested values.
+    fn deserialize<D: Deserializer<'de>>(self, decoder: D) -> Result<JsonInput, D::Error> {
+        decoder.deserialize_any(self)
+    }
+}
+
+/// Borrow keys without escape sequences until a new layout actually needs them.
+struct JsonKey<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for JsonKey<'de> {
+    /// Decode a map key with the string visitor, independent of object values.
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_str(KeyVisitor)
+    }
+}
+
+/// Keep unescaped names in the input buffer, copying transient decoded strings.
+struct KeyVisitor;
+
+impl<'de> Visitor<'de> for KeyVisitor {
+    /// A borrowed name or a decoded owned name.
+    type Value = JsonKey<'de>;
+
+    /// Report the expected JSON token.
+    fn expecting(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("a JSON key")
+    }
+
+    /// Direct slices remain valid for this parse.
+    fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
+        Ok(JsonKey(Cow::Borrowed(text)))
+    }
+
+    /// Escaped names can come from serde_json's reusable scratch buffer.
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(JsonKey(Cow::Owned(text.to_owned())))
+    }
+}
+
+impl<'de> Visitor<'de> for JsonVisitor<'_> {
+    /// A JSON node already converted to a script value.
+    type Value = JsonInput;
+
+    /// Describe the accepted input to the deserializer.
+    fn expecting(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("a JSON value")
+    }
+
+    /// JSON null is distinct from a missing BT value.
+    fn visit_unit<E>(self) -> Result<JsonInput, E> {
+        Ok(JsonInput(Value::Null))
+    }
+
+    /// Preserve JSON booleans without numeric conversion.
+    fn visit_bool<E>(self, value: bool) -> Result<JsonInput, E> {
+        Ok(JsonInput(Value::Bool(value)))
+    }
+
+    /// Preserve a signed integer exactly.
+    fn visit_i64<E>(self, value: i64) -> Result<JsonInput, E> {
+        Ok(JsonInput(Value::Int(value)))
+    }
+
+    /// Large positive integers use the same float fallback as serde_json::Number.
+    fn visit_u64<E>(self, value: u64) -> Result<JsonInput, E> {
+        Ok(JsonInput(
+            i64::try_from(value).map_or_else(|_| Value::Float(value as f64), Value::Int),
+        ))
+    }
+
+    /// Preserve the parser's floating-point result, including negative zero.
+    fn visit_f64<E>(self, value: f64) -> Result<JsonInput, E> {
+        Ok(JsonInput(Value::Float(value)))
+    }
+
+    /// Retain decoded UTF-8 independently of the source buffer.
+    fn visit_str<E>(self, value: &str) -> Result<JsonInput, E> {
+        Ok(JsonInput(Value::Str(value.to_owned())))
+    }
+
+    /// Append decoded nodes directly to the final array.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JsonInput, A::Error> {
+        let mut items = Vec::new();
+        let mut layout = None;
+        while let Some(JsonInput(value)) = seq.next_element_seed(JsonVisitor {
+            layout: Some(&mut layout),
+        })? {
+            items.push(value);
+        }
+        Ok(JsonInput(Value::Array(Rc::new(RefCell::new(items)))))
+    }
+
+    /// Preserve serde_json's sorted keys and last-write-wins duplicates. The
+    /// stable sort operates on one object's fields, never the whole document.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JsonInput, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(JsonKey(key)) = map.next_key::<JsonKey>()? {
+            if entries.is_empty() {
+                if key.starts_with("$serde_json::") {
+                    return Err(serde::de::Error::custom("reserved JSON tag"));
+                }
+                entries.reserve(8);
+            }
+            let JsonInput(value) = map.next_value()?;
+            entries.push((key, value));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(layout) = self.layout {
+            if (1..=16).contains(&entries.len())
+                && entries.windows(2).all(|pair| pair[0].0 != pair[1].0)
+            {
+                if let Some(keys) = layout.as_ref() {
+                    if keys.len() == entries.len()
+                        && keys
+                            .iter()
+                            .zip(&entries)
+                            .all(|(key, (k, _))| key.as_str() == k.as_ref())
+                    {
+                        let values = entries.into_iter().map(|(_, v)| v).collect();
+                        return Ok(JsonInput(Value::decoded_record(keys.clone(), values)));
+                    }
+                }
+                let (names, values): (Vec<_>, Vec<_>) = entries
+                    .into_iter()
+                    .map(|(key, v)| (key.into_owned(), v))
+                    .unzip();
+                let keys: Rc<[String]> = names.into();
+                *layout = Some(keys.clone());
+                return Ok(JsonInput(Value::decoded_record(keys, values)));
+            }
+        }
+        Ok(JsonInput(Value::object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.into_owned(), v))
+                .collect(),
+        )))
+    }
 }
 
 /// Parses integer text according to the specified base.
@@ -259,5 +430,43 @@ fn from_json_value(value: serde_json::Value) -> Value {
                 .map(|(key, value)| (key, from_json_value(value)))
                 .collect(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Check the direct decoder against the previous two-step JSON conversion.
+    #[test]
+    fn batch_json_decoding_preserves_number_key_and_escape_rules() {
+        for text in [
+            r#"[{"z":1,"a":2,"z":4},{"a":1,"z":3},{"z":12,"a":null}]"#,
+            r#"[{"\u0062":"\t\"\\\n","a":"京"},{"a":false,"b":[]},{}]"#,
+            r#"{"x":-0.0,"y":9223372036854775808,"z":-9223372036854775808}"#,
+            r#"[[],[{},{"a":1,"b":[{"x":false},{"x":null}]}],false]"#,
+            r#"{"\u0024serde_json::private::RawValue":"4"}"#,
+            r#"[{"a":false,"a":true}]"#,
+            "null",
+            "[[",
+            "1e999",
+            "[0] trailing",
+        ] {
+            let expected = serde_json::from_str::<serde_json::Value>(text)
+                .map(from_json_value)
+                .unwrap_or(Value::Null);
+            assert_eq!(
+                parse_json_text(text).to_json_string(),
+                expected.to_json_string(),
+                "{text}"
+            );
+        }
+        let text = "\"\\\u{0000}\n\t\u{001f}京😀";
+        assert_eq!(
+            Value::Str(text.to_owned()).to_json_string(),
+            serde_json::to_string(text).unwrap()
+        );
+        assert_eq!(Value::Float(f64::NAN).to_json_string(), "null");
+        assert_eq!(Value::Float(f64::INFINITY).to_json_string(), "null");
     }
 }

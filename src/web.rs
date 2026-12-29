@@ -34,7 +34,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Default Web request body limit, including forms and multipart uploads.
 const DEFAULT_WEB_REQUEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -329,7 +329,7 @@ fn site_router(site: &WebSiteConfig) -> Result<Router, String> {
         project_root,
         file_temp_path: PathBuf::from(&site.file_temp_path),
     };
-    let mut router = Router::new().hoop(affix_state::inject(state));
+    let mut router = Router::new().hoop(affix_state::inject(Arc::new(state)));
 
     if site.web_static_open
         && !site.web_static_path.is_empty()
@@ -477,7 +477,7 @@ async fn eval_request(
     depot: &mut Depot,
 ) -> Result<(), String> {
     let state = depot
-        .get_typed::<SiteState>()
+        .get_typed::<Arc<SiteState>>()
         .map_err(|_| "Web state was not injected".to_string())?
         .clone();
     let limits = web_resource_limits()?;
@@ -506,7 +506,7 @@ async fn eval_request(
 
 /// Executes a request under its inherited deadline and checks output limits while buffering.
 fn eval_request_blocking(
-    state: SiteState,
+    state: Arc<SiteState>,
     snapshot: WebRequestSnapshot,
 ) -> Result<WebEvalResult, String> {
     let context = request_context_from_snapshot(snapshot)?;
@@ -846,19 +846,19 @@ fn request_context_from_snapshot(
     let files = files_value(snapshot.files)?;
     let cookie = pair_object_value(snapshot.cookies);
     let session = session_value(snapshot.session_json);
-    let method = Value::Str(snapshot.method.clone());
+    let method = Value::Str(snapshot.method);
     let url = Value::Str(snapshot.url);
     let server = server_value(snapshot.server);
 
-    let mut web = IndexMap::new();
-    web.insert("url".to_string(), url.clone());
-    web.insert("get".to_string(), get.clone());
-    web.insert("post".to_string(), post.clone());
-    web.insert("method".to_string(), method.clone());
-    web.insert("server".to_string(), server.clone());
-    web.insert("files".to_string(), files.clone());
-    web.insert("cookie".to_string(), cookie.clone());
-    web.insert("session".to_string(), session.clone());
+    let mut web = IndexMap::with_capacity(12);
+    web.insert("url".to_string(), url);
+    web.insert("get".to_string(), get);
+    web.insert("post".to_string(), post);
+    web.insert("method".to_string(), method);
+    web.insert("server".to_string(), server);
+    web.insert("files".to_string(), files);
+    web.insert("cookie".to_string(), cookie);
+    web.insert("session".to_string(), session);
     web.insert(
         "header".to_string(),
         Value::NativeFunction("header".to_string()),
@@ -920,6 +920,9 @@ fn pair_object_value(items: Vec<(String, String)>) -> Value {
 
 /// Builds a Session object.
 fn session_value(text: String) -> Value {
+    if text.is_empty() || text == "{}" {
+        return object_value(IndexMap::new());
+    }
     serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .map(json_to_value)
@@ -952,10 +955,10 @@ fn post_snapshot(form: Option<&salvo::http::form::FormData>) -> Vec<WebFormField
 
 /// Builds a POST form object.
 fn post_value(fields: Vec<WebFormFieldSnapshot>) -> Value {
-    let mut values = IndexMap::new();
-    for field in fields {
+    let mut values = IndexMap::with_capacity(fields.len());
+    for mut field in fields {
         if field.values.len() == 1 {
-            values.insert(field.name, Value::Str(field.values[0].clone()));
+            values.insert(field.name, Value::Str(field.values.pop().unwrap()));
         } else {
             values.insert(
                 field.name,
@@ -1079,7 +1082,7 @@ fn server_value(server: WebServerSnapshot) -> Value {
             .map(|(key, value)| (key, Value::Str(value)))
             .collect(),
     );
-    let mut values = IndexMap::new();
+    let mut values = IndexMap::with_capacity(8);
     values.insert("method".to_string(), Value::Str(server.method));
     values.insert("version".to_string(), Value::Str(server.version));
     values.insert("scheme".to_string(), Value::Str(server.scheme));

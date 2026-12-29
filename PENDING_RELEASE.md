@@ -7,7 +7,7 @@ official website update page, then restore this file to this empty template.
 
 ## English
 
-- 2026-12-29: Reduce memory use for registers, arrays and objects, and speed up assignments, string appends, property access and simple scalar function calls. Finite integer loops that only accumulate supported sums can now compute the result directly when the runtime can prove that intermediate values stay in range. Short integer loops can also execute in numeric slots, including supported array reads, character-code lookups and calls to simple arithmetic functions. Speed up repeated string appends, padding, array construction, mapping, filtering and deduplication. Small integer objects built in a loop can share field names while retaining independent values and identity. Read-only numeric scans can avoid copying the array, and simple integer callbacks in map and filter can resolve their captured values once per traversal. Preserve ordinary execution for unsupported types or side effects. No syntax or configuration changes are required.
+- 2026-12-29: Reduce memory use for registers, arrays and objects, and speed up assignments, string appends, property access and simple scalar function calls. Finite integer loops that only accumulate supported sums can now compute the result directly when the runtime can prove that intermediate values stay in range. Short integer loops can also execute in numeric slots, including supported array reads, character-code lookups and calls to simple arithmetic functions. Speed up repeated string appends, padding, array construction, mapping, filtering and deduplication. Small integer objects built in a loop can share field names while retaining independent values and identity. Read-only numeric scans can avoid copying the array, and simple integer callbacks in map and filter can resolve their captured values once per traversal. Speed up mixed-type record scans, short array callbacks with branches or captured counters, and simple integer reductions. JSON arrays can share repeated field names, and JSON output uses one buffer. Web requests copy less site, form and request data while retaining execution deadlines. Preserve ordinary execution for unsupported types or side effects. No syntax or configuration changes are required.
 
 - 2026-12-17: Official `bt-app` builds remap local source paths and check the runtime for build machine directories. Rebuild existing desktop applications with the new runtime to remove those paths. Development builds retain local paths for debugging.
 
@@ -72,7 +72,7 @@ official website update page, then restore this file to this empty template.
 
 ## 简体中文
 
-- 2026-12-29：降低寄存器、数组和对象的内存占用，加快赋值、字符串追加、属性访问和简单标量函数调用。对于只进行受支持的累加运算的有限整数循环，运行时确认中间值不会溢出后可以直接计算总和。短整数循环还可使用数字槽位执行，支持部分数组读取、字符码读取和简单算术函数调用。加快字符串重复追加和填充，以及数组构建、映射、筛选和去重。循环中创建的小型整数对象可共享字段名，各对象的值和身份仍然独立。只读数值遍历可省去数组复制，映射和筛选中的简单整数回调可在每次遍历时只解析一次捕获值。对于不支持的类型或副作用，保留普通解释执行路径。无需修改语法或配置。
+- 2026-12-29：降低寄存器、数组和对象的内存占用，加快赋值、字符串追加、属性访问和简单标量函数调用。对于只进行受支持的累加运算的有限整数循环，运行时确认中间值不会溢出后可以直接计算总和。短整数循环还可使用数字槽位执行，支持部分数组读取、字符码读取和简单算术函数调用。加快字符串重复追加和填充，以及数组构建、映射、筛选和去重。循环中创建的小型整数对象可共享字段名，各对象的值和身份仍然独立。只读数值遍历可省去数组复制，映射和筛选中的简单整数回调可在每次遍历时只解析一次捕获值。加快混合类型记录遍历、含分支或捕获计数器的短数组回调，以及简单整数归约。JSON 数组可共享重复字段名，JSON 输出复用同一缓冲区。Web 请求减少站点、表单和请求数据的复制，保留执行超时检查。对于不支持的类型或副作用，保留普通解释执行路径。无需修改语法或配置。
 
 - 2026-12-17：`bt-app` 正式构建会映射本机源码路径，并检查运行时是否残留构建机目录。已有桌面应用需使用新运行时重新打包才能去除这些路径。开发版保留本机路径，便于调试。
 
