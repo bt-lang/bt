@@ -100,7 +100,7 @@ impl BtProcess {
             .first()
             .map(Value::to_string)
             .ok_or_else(|| "process() requires a program path argument".to_string())?;
-        Ok(Value::Process(Self {
+        Ok(Value::Process(Rc::new(Self {
             program,
             args: Vec::new(),
             envs: IndexMap::new(),
@@ -113,24 +113,24 @@ impl BtProcess {
             pipe_limit: None,
             child: Rc::new(RefCell::new(None)),
             pipes: Rc::new(RefCell::new(ProcessPipeSet::default())),
-        }))
+        })))
     }
 
     /// Calls a process method.
     pub fn call_method(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
         match method {
-            "arg" => Ok(Value::Process(self.with_arg(args.first()))),
-            "args" => Ok(Value::Process(self.with_args(args.first()))),
-            "env" => Ok(Value::Process(self.with_env(&args)?)),
-            "envs" => Ok(Value::Process(self.with_envs(args.first()))),
-            "current_dir" => Ok(Value::Process(self.with_current_dir(args.first()))),
-            "stdin" => Ok(Value::Process(self.with_stdin(args.first()))),
-            "inherit_stdio" => Ok(Value::Process(self.with_inherit_stdio())),
-            "null_stdio" => Ok(Value::Process(self.with_null_stdio())),
-            "window_hidden" => Ok(Value::Process(self.with_window_hidden())),
-            "pipe_limit" => Ok(Value::Process(self.with_pipe_limit(&args)?)),
-            "env_clear" => Ok(Value::Process(self.with_env_clear())),
-            "env_remove" => Ok(Value::Process(self.with_env_remove(args.first()))),
+            "arg" => Ok(Value::Process(Rc::new(self.with_arg(args.first())))),
+            "args" => Ok(Value::Process(Rc::new(self.with_args(args.first())))),
+            "env" => Ok(Value::Process(Rc::new(self.with_env(&args)?))),
+            "envs" => Ok(Value::Process(Rc::new(self.with_envs(args.first())))),
+            "current_dir" => Ok(Value::Process(Rc::new(self.with_current_dir(args.first())))),
+            "stdin" => Ok(Value::Process(Rc::new(self.with_stdin(args.first())))),
+            "inherit_stdio" => Ok(Value::Process(Rc::new(self.with_inherit_stdio()))),
+            "null_stdio" => Ok(Value::Process(Rc::new(self.with_null_stdio()))),
+            "window_hidden" => Ok(Value::Process(Rc::new(self.with_window_hidden()))),
+            "pipe_limit" => Ok(Value::Process(Rc::new(self.with_pipe_limit(&args)?))),
+            "env_clear" => Ok(Value::Process(Rc::new(self.with_env_clear()))),
+            "env_remove" => Ok(Value::Process(Rc::new(self.with_env_remove(args.first())))),
             "get_args" => Ok(Value::Array(Rc::new(RefCell::new(
                 self.args.iter().cloned().map(Value::Str).collect(),
             )))),
@@ -393,7 +393,7 @@ impl BtProcess {
             .map(|pipe| ProcessPipeReader::stderr(pipe, config));
         *self.pipes.borrow_mut() = ProcessPipeSet { stdout, stderr };
         *self.child.borrow_mut() = Some(child);
-        Ok(Value::Process(self.clone()))
+        Ok(Value::Process(Rc::new(self.clone())))
     }
 
     /// Kills the child process.
@@ -1181,7 +1181,7 @@ mod tests {
         else {
             panic!("process() should return a Process value");
         };
-        process
+        Rc::unwrap_or_clone(process)
     }
 
     /// Creates a process object with arguments.
@@ -1193,7 +1193,7 @@ mod tests {
         else {
             panic!("process.args() should return a Process value");
         };
-        process
+        Rc::unwrap_or_clone(process)
     }
 
     /// Creates a process object that executes a platform shell script.

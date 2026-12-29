@@ -1,3 +1,4 @@
+// This integer reduction can be evaluated directly. See vm-dynamic.bt for per-iteration dispatch.
 total = 0
 
 for i in 200000 {
@@ -5,4 +6,4 @@ for i in 200000 {
     total -= i % 11
 }
 
-assert(total > 0, 'vm arithmetic benchmark failed')
+assert(total == 27798266, 'vm arithmetic benchmark failed')

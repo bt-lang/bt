@@ -7,6 +7,8 @@ official website update page, then restore this file to this empty template.
 
 ## English
 
+- 2026-12-29: Reduce memory use for registers, arrays and objects, and speed up assignments, string appends, property access and simple scalar function calls. Finite integer loops that only accumulate supported sums can now compute the result directly when the runtime can prove that intermediate values stay in range. Other loops retain normal iteration. No syntax or configuration changes are required.
+
 - 2026-12-17: Official `bt-app` builds remap local source paths and check the runtime for build machine directories. Rebuild existing desktop applications with the new runtime to remove those paths. Development builds retain local paths for debugging.
 
 - 2026-12-17: `bt-app build` and `bt-app pack` now encrypt compressed resources in BTR v2 by default, without an app.json switch. Rebuild older packages from source and open standalone v2 files with a matching runtime. Existing self-contained executables keep their own runtime. Running a development directory or its `index.html` still uses ordinary source files. Packaged desktop scripts and includes can run in memory, while native components and local server mode may require temporary files. Packaged WebViews can no longer request backend scripts through the resource protocol. Offline protection does not provide publisher authentication or a safe place for credentials.
@@ -69,6 +71,8 @@ official website update page, then restore this file to this empty template.
   preserving the distinction from explicit `null`.
 
 ## 简体中文
+
+- 2026-12-29：降低寄存器、数组和对象的内存占用，加快赋值、字符串追加、属性访问和简单标量函数调用。对于只进行受支持的累加运算的有限整数循环，运行时确认中间值不会溢出后可以直接计算总和，其他循环仍按原方式逐次执行。无需修改语法或配置。
 
 - 2026-12-17：`bt-app` 正式构建会映射本机源码路径，并检查运行时是否残留构建机目录。已有桌面应用需使用新运行时重新打包才能去除这些路径。开发版保留本机路径，便于调试。
 

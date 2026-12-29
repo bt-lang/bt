@@ -395,6 +395,7 @@ if ($WebRequests -lt 1) {
 
 $Scenarios = @(
     [ordered]@{ name = "vm_arithmetic"; category = "vm"; script = "benches/vm-arithmetic.bt"; operations = 200000; unit = "loop" },
+    [ordered]@{ name = "vm_dynamic"; category = "vm"; script = "benches/vm-dynamic.bt"; operations = 100000; unit = "loop" },
     [ordered]@{ name = "function_closure"; category = "vm"; script = "benches/function-closure.bt"; operations = 50000; unit = "call" },
     [ordered]@{ name = "function_arguments"; category = "vm"; script = "benches/function-arguments.bt"; operations = 10000; unit = "call" },
     [ordered]@{ name = "object_array"; category = "runtime"; script = "benches/object-array.bt"; operations = 20000; unit = "item" },

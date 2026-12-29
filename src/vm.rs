@@ -4,7 +4,8 @@
 //! Web request frames add cooperative deadlines; ordinary CLI and desktop frames use the unchecked instruction loop.
 
 use crate::bytecode::{
-    Chunk, FunctionParam, Instruction, Register, SourceSpan, SymbolId, BYTECODE_FORMAT_VERSION,
+    BinaryOperand, Chunk, FunctionChunk, FunctionParam, Instruction, Register, SourceSpan,
+    SumInput, SumTerm, SymbolId, BYTECODE_FORMAT_VERSION,
 };
 use crate::compiler::Compiler;
 #[cfg(feature = "extensions")]
@@ -176,7 +177,7 @@ impl FramePool {
             None => self.idle.pop().unwrap_or_default(),
         };
         self.bytes -= frame.capacity_bytes();
-        frame.registers.resize(len, Value::Empty);
+        frame.registers.resize_with(len, || Value::Empty);
         frame.origins.resize(len, None);
         frame
     }
@@ -1135,14 +1136,94 @@ enum ExecSignal {
     Exit(Value),
 }
 
-/// The control flow result after the execution of a single instruction.
-enum ExecStep {
-    /// Executes the next instruction sequentially.
-    Next,
-    /// Jumps to the specified instruction index.
-    Jump(usize),
-    /// The current bytecode block ends and the execution signal is returned.
-    Signal(ExecSignal),
+/// Finite integer iteration bounds, widened before computing endpoints and sums.
+struct IntegerProgression {
+    /// Number of iterations, limited by the iterator's signed index.
+    count: i128,
+    /// First value, inclusive.
+    first: i128,
+    /// Last value reached by stepping, which may differ from the upper bound.
+    last: i128,
+    /// Final key is the value for counts and the ordinal for ranges.
+    last_key: i128,
+    /// True when the values form the sequence 0, 1, ..., count - 1.
+    unit: bool,
+}
+
+impl IntegerProgression {
+    /// Reject small loops, open ranges and iterators that would fail while advancing.
+    fn from_iterator(state: &IterState) -> Option<Self> {
+        let (count, first, step, ordinal_key) = match state {
+            IterState::Count {
+                index: 0,
+                count,
+                current: 0,
+                step,
+            } => (i128::from(*count), 0, i128::from(*step), false),
+            IterState::Range(range) if range.index == 0 && !range.finished => {
+                let first = i128::from(range.current);
+                let distance = (i128::from(range.end?) - first).abs();
+                let step = i128::from(range.step);
+                (
+                    distance / step + 1,
+                    first,
+                    step * i128::from(range.direction),
+                    true,
+                )
+            }
+            _ => return None,
+        };
+        if count < 8 || count > i128::from(i64::MAX) {
+            return None;
+        }
+        let last = first + step * (count - 1);
+        i64::try_from(last).ok()?;
+        let last_key = if ordinal_key { count - 1 } else { last };
+        Some(Self {
+            count,
+            first,
+            last,
+            last_key,
+            unit: first == 0 && step == 1,
+        })
+    }
+
+    /// Sums each sequence and proves every original intermediate is in range.
+    /// Absolute bounds cover every prefix, even when opposite signs cancel
+    /// in the final answer. A failed proof leaves the ordinary loop untouched.
+    fn reduce(&self, initial: i64, terms: &[SumTerm]) -> Option<i64> {
+        let n = self.count;
+        let mut total = i128::from(initial);
+        let mut bound = total.abs();
+        for term in terms {
+            let (sum, peak) = match term.input {
+                SumInput::One => (n, 1),
+                SumInput::Key => (n * self.last_key / 2, self.last_key),
+                SumInput::Value => (
+                    n * (self.first + self.last) / 2,
+                    self.first.abs().max(self.last.abs()),
+                ),
+                SumInput::Remainder(divisor) if self.unit && divisor > 0 => {
+                    let modulus = i128::from(divisor);
+                    let tail = n % modulus;
+                    // Every full cycle contains 0..modulus-1 once.
+                    (
+                        (n - tail) * (modulus - 1) / 2 + tail * (tail - 1) / 2,
+                        (modulus - 1).min(n - 1),
+                    )
+                }
+                SumInput::Remainder(_) => return None,
+            };
+            let factor = i128::from(term.factor);
+            let change = (peak * factor.abs()).checked_mul(n)?;
+            bound = bound.checked_add(change)?;
+            if bound > i128::from(i64::MAX) {
+                return None;
+            }
+            total += sum * factor;
+        }
+        i64::try_from(total).ok()
+    }
 }
 
 /// Try capture range within the current bytecode block.
@@ -1335,6 +1416,13 @@ impl Vm {
     /// Pushes the Chunk source code element information into the execution stack.
     fn push_source_frame(&mut self, chunk: &Chunk) -> bool {
         if chunk.source_file.is_empty() && chunk.source_dir.is_empty() {
+            return false;
+        }
+        // Calls within one source file share the same path context. Only a change
+        // of definition site needs fresh normalization and a matching stack pop.
+        if self.source_stack.last().is_some_and(|frame| {
+            frame.file == Path::new(&chunk.source_file) && frame.dir == Path::new(&chunk.source_dir)
+        }) {
             return false;
         }
         let file = if chunk.source_file.is_empty() {
@@ -1898,9 +1986,8 @@ impl Vm {
         owner_hint: Option<Rc<Chunk>>,
     ) -> Result<ExecSignal, VmError> {
         let pushed_source = self.push_source_frame(chunk);
-        let previous_function = self.current_function.clone();
-        let previous_span = self.current_span.clone();
-        self.current_function = function_name;
+        let previous_function = std::mem::replace(&mut self.current_function, function_name);
+        let previous_span = self.current_span.take();
         let mut frame = self.frame_pool.acquire(chunk.register_count as usize + 1);
         let locals = bindings.map(|bindings| {
             bindings.initialize(chunk, &mut frame.locals);
@@ -1957,7 +2044,7 @@ impl Vm {
         };
         let mut checkpoint = 0u8;
 
-        while ip < chunk.code.len() {
+        'dispatch: while ip < chunk.code.len() {
             self.current_span = chunk.spans.get(ip).cloned().flatten();
             if BOUNDED {
                 // Check every 256 instructions and before calls. Nested frames check at entry,
@@ -1969,7 +2056,10 @@ impl Vm {
                 }
                 checkpoint = checkpoint.wrapping_add(1);
             }
-            let step = (|| -> Result<ExecStep, VmError> {
+            // Keep the common path in the dispatch loop. Only explicit throws
+            // and nested script execution can transfer control to a handler.
+            let mut next_ip = ip + 1;
+            let thrown = 'instruction: {
                 match &chunk.code[ip] {
                     Instruction::LoadConst { dst, constant } => {
                         let value = chunk
@@ -1989,7 +2079,11 @@ impl Vm {
                                 self.error(ip, "template string source value must be a string")
                             );
                         };
-                        let text = self.expand_template(chunk, locals.as_deref(), template, ip)?;
+                        let text =
+                            match self.expand_template(chunk, locals.as_deref(), template, ip) {
+                                Ok(text) => text,
+                                Err(error) => break 'instruction Err(error),
+                            };
                         Self::write_register(&mut registers, *dst, Value::Str(text), ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
@@ -2014,17 +2108,10 @@ impl Vm {
                                 .and_then(LocalSlot::read)
                                 .or_else(|| chunk.is_local(*symbol).then_some(Value::Empty))
                         });
-                        let resolved = local_value.or_else(|| match self.globals.get(name) {
-                            Some(Value::Function(function_id)) => self
-                                .global_function_chunks
-                                .get(name)
-                                .map(|owner| Value::BoundFunction(*function_id, owner.clone()))
-                                .or(Some(Value::Function(*function_id))),
-                            Some(value) => Some(value.clone()),
-                            None => {
-                                Self::native_function(name).or_else(|| Self::native_constant(name))
-                            }
-                        });
+                        let resolved = local_value
+                            .or_else(|| self.global_value_for_name(name))
+                            .or_else(|| Self::native_function(name))
+                            .or_else(|| Self::native_constant(name));
                         let missing = resolved.is_none();
                         let value = resolved.unwrap_or(Value::Empty);
                         Self::write_register(&mut registers, *dst, value, ip)?;
@@ -2035,8 +2122,13 @@ impl Vm {
                             ip,
                         )?;
                     }
-                    Instruction::StoreGlobal { symbol, src } => {
-                        let value = Self::read_register(&registers, *src, ip)?.clone();
+                    Instruction::StoreGlobal { symbol, src }
+                    | Instruction::StoreMove { symbol, src } => {
+                        let value = if matches!(chunk.code[ip], Instruction::StoreMove { .. }) {
+                            Self::take_register(&mut registers, &mut origins, *src, ip)?
+                        } else {
+                            Self::read_register(&registers, *src, ip)?.clone()
+                        };
                         self.store_assignment_symbol(
                             chunk,
                             &mut chunk_owner,
@@ -2045,6 +2137,18 @@ impl Vm {
                             value,
                             ip,
                         )?;
+                    }
+                    Instruction::AddAssign { symbol, rhs } => {
+                        let right = Self::read_register(&registers, *rhs, ip)?;
+                        self.add_assign(
+                            chunk,
+                            locals.as_deref_mut(),
+                            *symbol,
+                            right,
+                            Self::read_origin(&origins, *rhs),
+                            ip,
+                        )?;
+                        Self::clear_register(&mut registers, &mut origins, *rhs, ip)?;
                     }
                     Instruction::StoreConst { symbol, src } => {
                         let value = Self::read_register(&registers, *src, ip)?.clone();
@@ -2075,7 +2179,18 @@ impl Vm {
                     }
                     Instruction::Binary { op, lhs, rhs } => {
                         let left = Self::read_register(&registers, *lhs, ip)?;
-                        let right = Self::read_register(&registers, *rhs, ip)?;
+                        let (right, origin) = match *rhs {
+                            BinaryOperand::Register(reg) => (
+                                Self::read_register(&registers, reg, ip)?,
+                                Self::read_origin(&origins, reg),
+                            ),
+                            BinaryOperand::Constant(id) => (
+                                chunk.constants.get(id as usize).ok_or_else(|| {
+                                    self.error(ip, "constant pool subscript out of bounds")
+                                })?,
+                                None,
+                            ),
+                        };
                         let value = Self::eval_binary(op, left, right).map_err(|message| {
                             self.binary_error(
                                 chunk,
@@ -2084,11 +2199,13 @@ impl Vm {
                                 left,
                                 right,
                                 Self::read_origin(&origins, *lhs),
-                                Self::read_origin(&origins, *rhs),
+                                origin,
                                 message,
                             )
                         })?;
-                        Self::clear_register(&mut registers, &mut origins, *rhs, ip)?;
+                        if let BinaryOperand::Register(reg) = rhs {
+                            Self::clear_register(&mut registers, &mut origins, *reg, ip)?;
+                        }
                         Self::write_register(&mut registers, *lhs, value, ip)?;
                         Self::write_origin(&mut origins, *lhs, self.span_origin(ip), ip)?;
                     }
@@ -2154,7 +2271,7 @@ impl Vm {
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
                     Instruction::MakeObject { dst, entries } => {
-                        let mut values = IndexMap::new();
+                        let mut values = IndexMap::with_capacity(entries.len());
                         for (symbol, register) in entries {
                             let key = chunk
                                 .symbols
@@ -2175,6 +2292,19 @@ impl Vm {
                             ip,
                         )?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
+                    }
+                    Instruction::GetConstProperty { object, key } => {
+                        let receiver = Self::read_register(&registers, *object, ip)?;
+                        let key = chunk.constants.get(*key as usize).ok_or_else(|| {
+                            self.error(ip, "constant pool subscript out of bounds")
+                        })?;
+                        let private =
+                            Self::is_this_origin(chunk, Self::read_origin(&origins, *object));
+                        let result = self
+                            .get_property(receiver, key, private)
+                            .map_err(|message| self.error(ip, message))?;
+                        Self::write_register(&mut registers, *object, result, ip)?;
+                        Self::write_origin(&mut origins, *object, self.span_origin(ip), ip)?;
                     }
                     Instruction::GetProperty { dst, object, key } => {
                         let object_register = *object;
@@ -2234,7 +2364,7 @@ impl Vm {
                             .name(*name)
                             .unwrap_or("<anonymous>")
                             .to_string();
-                        let mut values = IndexMap::new();
+                        let mut values = IndexMap::with_capacity(members.len());
                         for (symbol, register, is_public) in members {
                             let key = chunk
                                 .symbols
@@ -2325,6 +2455,20 @@ impl Vm {
                         )?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
+                    Instruction::TrySum { symbol, terms } => {
+                        // The guard is outside the back edge. A rejected guard
+                        // costs one dispatch per loop, never one per iteration.
+                        if let Some(end) = self.try_sum(
+                            chunk,
+                            locals.as_deref_mut(),
+                            &registers,
+                            *symbol,
+                            terms,
+                            ip,
+                        )? {
+                            next_ip = end;
+                        }
+                    }
                     Instruction::IterNext {
                         iterator,
                         key_symbol,
@@ -2343,7 +2487,8 @@ impl Vm {
                                 .map_err(|message| self.error(ip, message))?
                         };
                         let Some((key, value)) = next else {
-                            return Ok(ExecStep::Jump(*jump_to_end as usize));
+                            ip = *jump_to_end as usize;
+                            continue 'dispatch;
                         };
                         if let Some(symbol) = key_symbol {
                             self.store_symbol(chunk, locals.as_deref_mut(), *symbol, key, ip)?;
@@ -2369,7 +2514,8 @@ impl Vm {
                                 .map_err(|message| self.error(ip, message))?
                         };
                         let Some((_, value)) = next else {
-                            return Ok(ExecStep::Jump(*jump_to_end as usize));
+                            ip = *jump_to_end as usize;
+                            continue 'dispatch;
                         };
                         self.destructure_assign(
                             chunk,
@@ -2398,38 +2544,44 @@ impl Vm {
                                 ip,
                             )?);
                         }
-                        let value = self.call_value(chunk, &callee, values, ip)?;
+                        let value = match self.call_value(chunk, &callee, values, ip) {
+                            Ok(value) => value,
+                            Err(error) => break 'instruction Err(error),
+                        };
                         Self::write_register(&mut registers, *dst, value, ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
                     Instruction::Jump { target } => {
-                        return Ok(ExecStep::Jump(*target as usize));
+                        next_ip = *target as usize;
                     }
                     Instruction::JumpIfFalse { condition, target } => {
                         let truthy = Self::read_register(&registers, *condition, ip)?.is_truthy();
                         Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                         if !truthy {
-                            return Ok(ExecStep::Jump(*target as usize));
+                            next_ip = *target as usize;
                         }
                     }
                     Instruction::KeepIfFalse { condition, target } => {
                         if !Self::read_register(&registers, *condition, ip)?.is_truthy() {
-                            return Ok(ExecStep::Jump(*target as usize));
+                            next_ip = *target as usize;
+                        } else {
+                            Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                         }
-                        Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                     }
                     Instruction::KeepIfTrue { condition, target } => {
                         if Self::read_register(&registers, *condition, ip)?.is_truthy() {
-                            return Ok(ExecStep::Jump(*target as usize));
+                            next_ip = *target as usize;
+                        } else {
+                            Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                         }
-                        Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                     }
                     Instruction::KeepIfNotNullish { condition, target } => {
                         let value = Self::read_register(&registers, *condition, ip)?;
                         if !matches!(value, Value::Null | Value::Empty) {
-                            return Ok(ExecStep::Jump(*target as usize));
+                            next_ip = *target as usize;
+                        } else {
+                            Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                         }
-                        Self::clear_register(&mut registers, &mut origins, *condition, ip)?;
                     }
                     Instruction::EnterTry {
                         catch_target,
@@ -2455,57 +2607,40 @@ impl Vm {
                     }
                     Instruction::Return { src } => {
                         let value = Self::take_register(&mut registers, &mut origins, *src, ip)?;
-                        return Ok(ExecStep::Signal(ExecSignal::Return(value)));
+                        return Ok(ExecSignal::Return(value));
                     }
                     Instruction::Throw { src } => {
                         let value = Self::take_register(&mut registers, &mut origins, *src, ip)?;
-                        return Ok(ExecStep::Signal(ExecSignal::Throw(value)));
+                        break 'instruction Ok(value);
                     }
-                    Instruction::Halt => return Ok(ExecStep::Signal(ExecSignal::Done)),
+                    Instruction::Halt => return Ok(ExecSignal::Done),
                 }
-                Ok(ExecStep::Next)
-            })();
-            let step = match step {
-                Ok(ExecStep::Signal(ExecSignal::Throw(value))) => {
-                    if let Some(handler) = try_stack.pop() {
-                        self.store_symbol(
-                            chunk,
-                            locals.as_deref_mut(),
-                            handler.error_symbol,
-                            value,
-                            ip,
-                        )?;
-                        ExecStep::Jump(handler.catch_target)
-                    } else {
-                        return Ok(ExecSignal::Throw(value));
-                    }
+                if let Some(value) = &self.exit_value {
+                    return Ok(ExecSignal::Exit(value.clone()));
                 }
-                Ok(step) => step,
-                Err(err) if err.throw_value.is_some() => {
-                    let value = err.throw_value.clone().unwrap_or(Value::Empty);
-                    if let Some(handler) = try_stack.pop() {
-                        self.store_symbol(
-                            chunk,
-                            locals.as_deref_mut(),
-                            handler.error_symbol,
-                            value,
-                            ip,
-                        )?;
-                        ExecStep::Jump(handler.catch_target)
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
+                ip = next_ip;
+                continue 'dispatch;
             };
-            if let Some(value) = self.exit_value.clone() {
-                return Ok(ExecSignal::Exit(value));
-            }
-            match step {
-                ExecStep::Next => ip += 1,
-                ExecStep::Jump(target) => ip = target,
-                ExecStep::Signal(signal) => return Ok(signal),
-            }
+            // Ordinary runtime errors are not catchable. Preserve the complete
+            // original error when a nested throw crosses this frame unhandled.
+            let Some(handler) = try_stack.pop() else {
+                return thrown.map(ExecSignal::Throw);
+            };
+            let value = match thrown {
+                Ok(value) => value,
+                Err(mut error) => match error.throw_value.take() {
+                    Some(value) => value,
+                    None => return Err(error),
+                },
+            };
+            self.store_symbol(
+                chunk,
+                locals.as_deref_mut(),
+                handler.error_symbol,
+                value,
+                ip,
+            )?;
+            ip = handler.catch_target;
         }
 
         Ok(ExecSignal::Done)
@@ -2965,20 +3100,40 @@ impl Vm {
         key: &Value,
         allow_private: bool,
     ) -> Result<Value, String> {
-        // Attribute key is converted only once during the entire read. Prototype method invocation is a popular path in scripting languages.
-        // Repeating `to_string()` will create short-lived strings in each `obj.xxx()`, `arr.len()`.
+        // Numeric indices already have the right representation. Other keys
+        // borrow their spelling until a bound method actually needs to own it.
+        if let Value::Int(index) = key {
+            match object {
+                Value::Array(values) => {
+                    return Ok(usize::try_from(*index)
+                        .ok()
+                        .and_then(|i| values.borrow().get(i).cloned())
+                        .unwrap_or(Value::Empty));
+                }
+                Value::Bytes(bytes) => {
+                    return Ok(usize::try_from(*index)
+                        .ok()
+                        .and_then(|i| bytes.byte_at(i))
+                        .map_or(Value::Empty, |byte| Value::Int(i64::from(byte))));
+                }
+                _ => {}
+            }
+        }
+        let owned;
         let key_text = match key {
-            Value::Str(value) => value.clone(),
-            Value::Int(index) if *index >= 0 => index.to_string(),
-            other => other.to_string(),
+            Value::Str(text) => text.as_str(),
+            other => {
+                owned = other.to_string();
+                &owned
+            }
         };
         match object {
             Value::Array(values) => Ok(if let Ok(index) = key_text.parse::<usize>() {
                 values.borrow().get(index).cloned().unwrap_or(Value::Empty)
-            } else if Self::is_array_method(&key_text) {
+            } else if Self::is_array_method(key_text) {
                 Value::NativeMethod {
                     receiver: Box::new(object.clone()),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 }
             } else {
@@ -2986,7 +3141,7 @@ impl Vm {
             }),
             Value::Object(values) => Ok(values
                 .borrow()
-                .get(&key_text)
+                .get(key_text)
                 .map(|value| {
                     if matches!(
                         value,
@@ -2994,7 +3149,7 @@ impl Vm {
                     ) {
                         Value::NativeMethod {
                             receiver: Box::new(object.clone()),
-                            name: key_text.clone(),
+                            name: key_text.to_owned(),
                             allow_private,
                         }
                     } else {
@@ -3002,10 +3157,10 @@ impl Vm {
                     }
                 })
                 .unwrap_or_else(|| {
-                    if Self::is_object_method(&key_text) {
+                    if Self::is_object_method(key_text) {
                         Value::NativeMethod {
                             receiver: Box::new(object.clone()),
-                            name: key_text,
+                            name: key_text.to_owned(),
                             allow_private,
                         }
                     } else {
@@ -3013,14 +3168,14 @@ impl Vm {
                     }
                 })),
             Value::Instance(instance) => {
-                Self::get_instance_member(object, instance, &key_text, allow_private)
+                Self::get_instance_member(object, instance, key_text, allow_private)
             }
             Value::Class(class_name, values) => {
-                let Some(member) = values.get(&key_text) else {
+                let Some(member) = values.get(key_text) else {
                     if key_text == "new" {
                         return Ok(Value::NativeMethod {
                             receiver: Box::new(object.clone()),
-                            name: key_text,
+                            name: key_text.to_owned(),
                             allow_private,
                         });
                     }
@@ -3047,7 +3202,7 @@ impl Vm {
                     ) {
                         Value::NativeMethod {
                             receiver: Box::new(object.clone()),
-                            name: key_text,
+                            name: key_text.to_owned(),
                             allow_private,
                         }
                     } else {
@@ -3055,10 +3210,10 @@ impl Vm {
                     }
                 })
             }
-            Value::Str(_) => Ok(if Self::is_string_method(&key_text) {
+            Value::Str(_) => Ok(if Self::is_string_method(key_text) {
                 Value::NativeMethod {
                     receiver: Box::new(object.clone()),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 }
             } else {
@@ -3069,10 +3224,10 @@ impl Vm {
                     .byte_at(index)
                     .map(|byte| Value::Int(byte as i64))
                     .unwrap_or(Value::Empty)
-            } else if BtBytes::is_method(&key_text) {
+            } else if BtBytes::is_method(key_text) {
                 Value::NativeMethod {
                     receiver: Box::new(object.clone()),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 }
             } else {
@@ -3086,41 +3241,41 @@ impl Vm {
                             .to_string(),
                     );
                 }
-                Ok(if value.has_method(&key_text)? {
+                Ok(if value.has_method(key_text)? {
                     Value::NativeMethod {
                         receiver: Box::new(object.clone()),
-                        name: key_text,
+                        name: key_text.to_owned(),
                         allow_private,
                     }
                 } else {
                     Value::Empty
                 })
             }
-            Value::Int(_) | Value::Float(_) => Ok(if Self::is_number_method(&key_text) {
+            Value::Int(_) | Value::Float(_) => Ok(if Self::is_number_method(key_text) {
                 Value::NativeMethod {
                     receiver: Box::new(object.clone()),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 }
             } else {
                 Value::Empty
             }),
-            Value::Bt(value) => Ok(value.get_property(&key_text).unwrap_or_else(|| {
-                if BtRuntime::is_method(&key_text) {
+            Value::Bt(value) => Ok(value.get_property(key_text).unwrap_or_else(|| {
+                if BtRuntime::is_method(key_text) {
                     Value::NativeMethod {
                         receiver: Box::new(object.clone()),
-                        name: key_text,
+                        name: key_text.to_owned(),
                         allow_private,
                     }
                 } else {
                     Value::Empty
                 }
             })),
-            Value::Math(value) => Ok(value.get_property(&key_text).unwrap_or_else(|| {
-                if Self::is_math_method(&key_text) {
+            Value::Math(value) => Ok(value.get_property(key_text).unwrap_or_else(|| {
+                if Self::is_math_method(key_text) {
                     Value::NativeMethod {
                         receiver: Box::new(object.clone()),
-                        name: key_text,
+                        name: key_text.to_owned(),
                         allow_private,
                     }
                 } else {
@@ -3131,10 +3286,10 @@ impl Vm {
             Value::ExtObject(object) => Ok(self
                 .extension_manager
                 .as_deref()
-                .filter(|manager| manager.has_method(object, &key_text))
+                .filter(|manager| manager.has_method(object, key_text))
                 .map(|_| Value::NativeMethod {
                     receiver: Box::new(Value::ExtObject(object.clone())),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 })
                 .unwrap_or(Value::Empty)),
@@ -3156,14 +3311,14 @@ impl Vm {
             | Value::Reqwest(_)
             | Value::Device(_) => Ok(Value::NativeMethod {
                 receiver: Box::new(object.clone()),
-                name: key_text,
+                name: key_text.to_owned(),
                 allow_private,
             }),
             Value::Task(_) => Ok(
-                if matches!(key_text.as_str(), "await" | "done" | "result" | "on_done") {
+                if matches!(key_text, "await" | "done" | "result" | "on_done") {
                     Value::NativeMethod {
                         receiver: Box::new(object.clone()),
-                        name: key_text,
+                        name: key_text.to_owned(),
                         allow_private,
                     }
                 } else {
@@ -3173,7 +3328,7 @@ impl Vm {
             Value::Timer(_) => Ok(if key_text == "cancel" {
                 Value::NativeMethod {
                     receiver: Box::new(object.clone()),
-                    name: key_text,
+                    name: key_text.to_owned(),
                     allow_private,
                 }
             } else {
@@ -3435,18 +3590,18 @@ impl Vm {
     /// method whitelist avoids rebuilding `NativeMethod` values in the main property path.
     fn get_net_object_property(
         object: &Value,
-        key: String,
+        key: &str,
         kind: &'static str,
         addr: String,
         methods: &[&str],
         allow_private: bool,
     ) -> Value {
-        match key.as_str() {
+        match key {
             "addr" => Value::Str(addr),
             "type" => Value::Str(kind.to_string()),
             _ if methods.iter().any(|method| *method == key) => Value::NativeMethod {
                 receiver: Box::new(object.clone()),
-                name: key,
+                name: key.to_owned(),
                 allow_private,
             },
             _ => Value::Empty,
@@ -3768,6 +3923,67 @@ impl Vm {
         locals[index].write(value);
     }
 
+    /// Evaluates a leaf with no calls, jumps or writes directly from its arguments.
+    /// Only scalar inputs are copied. A lookup miss or arithmetic error re-enters
+    /// the full frame so defaults, global resolution and source diagnostics stay intact.
+    fn scalar_leaf(
+        function: &FunctionChunk,
+        args: &[Value],
+        captures: Option<&[Option<LocalCell>]>,
+    ) -> Option<Value> {
+        let chunk = &function.chunk;
+        let operand = |load: &Instruction, register| {
+            let value = match *load {
+                Instruction::LoadConst { dst, constant } if dst == register => {
+                    chunk.constants.get(constant as usize)?
+                }
+                Instruction::LoadGlobal { dst, symbol } if dst == register => {
+                    // Resolve duplicate parameter names in binding order.
+                    if let Some(index) = function
+                        .params
+                        .iter()
+                        .rposition(|param| param.symbol == symbol)
+                    {
+                        args.get(index)?
+                    } else if !chunk.is_local(symbol) {
+                        let slot = captures?.get(symbol as usize)?.as_ref()?.borrow();
+                        return slot.as_ref()?.copy_scalar();
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            value.copy_scalar()
+        };
+        match chunk.code.as_slice() {
+            [load, Instruction::Return { src }, Instruction::Halt] => operand(load, *src),
+            [left, Instruction::Binary {
+                op,
+                lhs,
+                rhs: BinaryOperand::Constant(id),
+            }, Instruction::Return { src }, Instruction::Halt]
+                if lhs == src =>
+            {
+                let left = operand(left, *lhs)?;
+                let right = chunk.constants.get(*id as usize)?.copy_scalar()?;
+                Self::eval_binary(op, &left, &right).ok()
+            }
+            [left, right, Instruction::Binary {
+                op,
+                lhs,
+                rhs: BinaryOperand::Register(rhs),
+            }, Instruction::Return { src }, Instruction::Halt]
+                if lhs == src && lhs != rhs =>
+            {
+                let left = operand(left, *lhs)?;
+                let right = operand(right, *rhs)?;
+                Self::eval_binary(op, &left, &right).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Executes a user function in a new frame, borrowing its inherited capture table.
     fn call_user_function_inner(
         &mut self,
@@ -3785,6 +4001,18 @@ impl Vm {
             function: self.current_function.clone(),
             throw_value: None,
         })?;
+        // Bounded Web calls keep their frame-entry deadline check. Methods,
+        // missing arguments and outermost calls keep their regular frame lifecycle.
+        if self.active_frames != 0
+            && self.execution_budget.is_none()
+            && this_value.is_none()
+            && args.len() >= function.params.len()
+            && function.chunk.code.len() <= 5
+        {
+            if let Some(value) = Self::scalar_leaf(function, &args, captures) {
+                return Ok(value);
+            }
+        }
         let bindings = FunctionBindings {
             captures,
             params: &function.params,
@@ -3963,6 +4191,86 @@ impl Vm {
         }
     }
 
+    /// Commits a reduction only after validating both the iterator and all bindings.
+    /// The fallback observes exactly the original iterator and variable state.
+    fn try_sum(
+        &mut self,
+        chunk: &Chunk,
+        mut locals: Option<&mut LocalScope>,
+        registers: &[Value],
+        symbol: SymbolId,
+        terms: &[SumTerm],
+        ip: usize,
+    ) -> Result<Option<usize>, VmError> {
+        let Some(Instruction::IterNext {
+            iterator,
+            key_symbol,
+            value_symbol,
+            jump_to_end,
+        }) = chunk.code.get(ip + 1)
+        else {
+            return Ok(None);
+        };
+        let Value::Iterator(state) = Self::read_register(registers, *iterator, ip)? else {
+            return Ok(None);
+        };
+        let Some(sequence) = IntegerProgression::from_iterator(&state.borrow()) else {
+            return Ok(None);
+        };
+        for binding in [Some(symbol), *key_symbol, *value_symbol]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(slots) = locals.as_deref() {
+                if matches!(slots.get(binding as usize), Some(LocalSlot::Shared(_))) {
+                    return Ok(None);
+                }
+                if Self::resolves_local(chunk, slots, binding) {
+                    continue;
+                }
+            }
+            let name = Self::symbol_name(chunk, binding, ip)?;
+            if self.global_constants.contains(name) || Self::is_native_constant_name(name) {
+                return Ok(None);
+            }
+        }
+        let accumulator = match locals.as_deref() {
+            Some(slots) if Self::resolves_local(chunk, slots, symbol) => {
+                match slots.get(symbol as usize) {
+                    Some(LocalSlot::Inline(value)) => Some(value),
+                    _ => None,
+                }
+            }
+            _ => self.globals.get(Self::symbol_name(chunk, symbol, ip)?),
+        };
+        let Some(Value::Int(initial)) = accumulator else {
+            return Ok(None);
+        };
+        let Some(total) = sequence.reduce(*initial, terms) else {
+            return Ok(None);
+        };
+        if let Some(key) = key_symbol {
+            self.store_symbol(
+                chunk,
+                locals.as_deref_mut(),
+                *key,
+                Value::Int(sequence.last_key as i64),
+                ip,
+            )?;
+        }
+        if let Some(value) = value_symbol {
+            self.store_symbol(
+                chunk,
+                locals.as_deref_mut(),
+                *value,
+                Value::Int(sequence.last as i64),
+                ip,
+            )?;
+        }
+        self.store_assignment_symbol(chunk, &mut None, locals, symbol, Value::Int(total), ip)?;
+        Ok(Some(*jump_to_end as usize))
+    }
+
     /// Gets the next set of key/values from the iterator.
     fn next_iterator_item(state: &mut IterState) -> Result<Option<(Value, Value)>, String> {
         match state {
@@ -4050,6 +4358,86 @@ impl Vm {
         Ok(Some((Value::Int(key), Value::Int(value))))
     }
 
+    /// Updates a discarded addition in place when both operands have a stable scalar type.
+    /// No borrow of a captured cell may survive a conversion that could inspect its owner.
+    fn add_assign(
+        &mut self,
+        chunk: &Chunk,
+        mut locals: Option<&mut LocalScope>,
+        symbol: SymbolId,
+        right: &Value,
+        right_origin: Option<&ValueOrigin>,
+        ip: usize,
+    ) -> Result<(), VmError> {
+        let name = Self::symbol_name(chunk, symbol, ip)?;
+        let local = locals
+            .as_deref()
+            .is_some_and(|slots| Self::resolves_local(chunk, slots, symbol));
+        let left = if local {
+            match locals
+                .as_deref_mut()
+                .and_then(|slots| slots.get_mut(symbol as usize))
+            {
+                Some(LocalSlot::Inline(value)) => {
+                    if value.try_add_in_place(right) {
+                        return Ok(());
+                    }
+                    Some(value.clone())
+                }
+                Some(LocalSlot::Shared(cell)) => {
+                    let mut slot = cell.borrow_mut();
+                    if slot
+                        .as_mut()
+                        .is_some_and(|value| value.try_add_in_place(right))
+                    {
+                        return Ok(());
+                    }
+                    Some(slot.clone().unwrap_or(Value::Empty))
+                }
+                _ => Some(Value::Empty),
+            }
+        } else {
+            if !self.global_constants.contains(name) && !Self::is_native_constant_name(name) {
+                if let Some(value) = self.globals.get_mut(name) {
+                    if value.try_add_in_place(right) {
+                        if locals.is_none() {
+                            self.global_function_chunks.remove(name);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            self.global_value_for_name(name)
+                .or_else(|| Self::native_function(name))
+                .or_else(|| Self::native_constant(name))
+        };
+        let origin = self.variable_origin(ip, symbol, left.is_none());
+        let left = left.unwrap_or(Value::Empty);
+        let result = left.add(right).map_err(|message| {
+            self.binary_error(
+                chunk,
+                ip,
+                &TokenKind::Plus,
+                &left,
+                right,
+                origin.as_ref(),
+                right_origin,
+                message,
+            )
+        })?;
+        // Addition can only produce a scalar, so it never needs a new function owner.
+        self.store_assignment_symbol(chunk, &mut None, locals, symbol, result, ip)
+    }
+
+    /// Reuses the key allocation for assignments to an existing global binding.
+    fn write_global(&mut self, name: &str, value: Value) {
+        if let Some(slot) = self.globals.get_mut(name) {
+            *slot = value;
+        } else {
+            self.globals.insert(name.to_owned(), value);
+        }
+    }
+
     /// Writes a variable symbol according to ordinary assignment rules.
     ///
     /// Functions write to declared or captured bindings first. Top-level assignments also record
@@ -4067,11 +4455,11 @@ impl Vm {
             if Self::resolves_local(chunk, locals, symbol) {
                 Self::write_local(locals, symbol, value);
             } else {
-                let name = Self::symbol_name(chunk, symbol, ip)?.to_string();
-                if self.global_constants.contains(&name) || Self::is_native_constant_name(&name) {
+                let name = Self::symbol_name(chunk, symbol, ip)?;
+                if self.global_constants.contains(name) || Self::is_native_constant_name(name) {
                     return Err(self.error(ip, format!("constant `{}` cannot be reassigned", name)));
                 }
-                self.globals.insert(name, value);
+                self.write_global(name, value);
             }
         } else {
             self.store_global_assignment_symbol(chunk, chunk_owner, symbol, value, ip)?;
@@ -4132,19 +4520,19 @@ impl Vm {
         value: Value,
         ip: usize,
     ) -> Result<(), VmError> {
-        let name = Self::symbol_name(chunk, symbol, ip)?.to_string();
-        if self.global_constants.contains(&name) || Self::is_native_constant_name(&name) {
+        let name = Self::symbol_name(chunk, symbol, ip)?;
+        if self.global_constants.contains(name) || Self::is_native_constant_name(name) {
             return Err(self.error(ip, format!("constant `{}` cannot be reassigned", name)));
         }
         if matches!(value, Value::Function(_)) {
             let owner = chunk_owner
                 .get_or_insert_with(|| Rc::new(chunk.clone()))
                 .clone();
-            self.global_function_chunks.insert(name.clone(), owner);
+            self.global_function_chunks.insert(name.to_owned(), owner);
         } else {
-            self.global_function_chunks.remove(&name);
+            self.global_function_chunks.remove(name);
         }
-        self.globals.insert(name, value);
+        self.write_global(name, value);
         Ok(())
     }
 
@@ -4262,11 +4650,11 @@ impl Vm {
                 return Ok(());
             }
         }
-        let name = Self::symbol_name(chunk, symbol, ip)?.to_string();
-        if self.global_constants.contains(&name) || Self::is_native_constant_name(&name) {
+        let name = Self::symbol_name(chunk, symbol, ip)?;
+        if self.global_constants.contains(name) || Self::is_native_constant_name(name) {
             return Err(self.error(ip, format!("constant `{}` cannot be reassigned", name)));
         }
-        self.globals.insert(name, value);
+        self.write_global(name, value);
         Ok(())
     }
 
@@ -4296,7 +4684,7 @@ impl Vm {
         if self.global_constants.contains(name) || Self::is_native_constant_name(name) {
             return Err(self.error(ip, format!("constant `{}` cannot be reassigned", name)));
         }
-        self.globals.insert(name.to_string(), value);
+        self.write_global(name, value);
         Ok(())
     }
 
@@ -8780,6 +9168,213 @@ mod tests {
         assert!(first[inner.symbols.id("later").unwrap() as usize].is_none());
         Vm::write_local(&mut locals, bound, Value::Int(7));
         assert_eq!(*cell.borrow(), Some(Value::Int(7)));
+    }
+
+    /// Compare the guarded loop with the same compiled fallback, including the
+    /// final exposed key and value, zero counts and non-divisible endpoints.
+    #[test]
+    fn integer_reductions_match_iteration() {
+        for header in [
+            "0",
+            "1",
+            "7",
+            "8",
+            "13",
+            "99 step 4",
+            "0..73",
+            "4..102 step 3",
+            "100..4 step 7",
+            "(-53)..45 step 2",
+            "50..(-38) step 3",
+            "[3, 5, 7, 11, 13, 17, 19, 23, 29]",
+        ] {
+            for body in [
+                "sum += x",
+                "sum += 2 * (x + 5) - k; sum -= x * 3",
+                "sum -= (x % 9) * 4; sum += x % 5",
+                "sum -= 4; sum += k",
+            ] {
+                let source = format!(
+                    "k = 12; x = 42; sum = 19; for k, x in {header} {{ {body} }}; print json([sum, k, x])"
+                );
+                let mut chunk = compile_test_entry(&source);
+                let guard = chunk
+                    .code
+                    .iter()
+                    .position(|op| matches!(op, Instruction::TrySum { .. }))
+                    .expect("expected a reduction guard");
+                let actual = Vm::new().run(&chunk).unwrap();
+                chunk.code[guard] = Instruction::Jump {
+                    target: (guard + 1) as u32,
+                };
+                let expected = Vm::new().run(&chunk).unwrap();
+                assert_eq!(actual, expected, "{source}");
+            }
+        }
+    }
+
+    /// No iteration may disappear if a type, mutable binding or side effect
+    /// requires execution in source order.
+    #[test]
+    fn reduction_guards_preserve_dynamic_bindings_and_effects() {
+        let result = run_test_source(
+            r#"
+fn local(n) { let sum = 3; for i in n { sum += i }; [sum, i] }
+fn shared() {
+    let count = 0
+    fn read() { count }
+    for 10 { count += 3 }
+    read()
+}
+total = 0.5
+for i in 12 { total += i }
+text = 'a'
+for 9 { text += 1 }
+calls = 0
+fn step(x) { calls += 1; x }
+sum = 0
+for j in 12 { sum += step(j) }
+assert(calls == 12 && sum == 66 && j == 11)
+for j in 10 { j += 1 }
+assert(j == 10)
+json([local(12), shared(), total, text])
+"#,
+        );
+        assert_eq!(
+            result,
+            Value::Str(r#"[[69,11],30,66.5,"a111111111"]"#.into())
+        );
+        for source in [
+            "for i in 10 { i += 2 }",
+            "for i in 10 { value += run(i) }",
+            "for i in 10 { value += i; break }",
+            "for i in 10 { value += i; other -= 1 }",
+            "for i in 10 { value += i % 0 }",
+            "for _ in 10 { value += _ }",
+        ] {
+            assert!(
+                !compile_test_entry(source)
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, Instruction::TrySum { .. })),
+                "{source}"
+            );
+        }
+    }
+
+    /// Reject even cancelling terms if their original intermediate could overflow.
+    #[test]
+    fn reduction_bounds_cover_partial_sums_and_iterator_overflow() {
+        let sequence = IntegerProgression::from_iterator(&IterState::Count {
+            index: 0,
+            count: 100,
+            current: 0,
+            step: 1,
+        })
+        .unwrap();
+        let terms = [
+            SumTerm {
+                input: SumInput::Value,
+                factor: 1,
+            },
+            SumTerm {
+                input: SumInput::Value,
+                factor: -1,
+            },
+        ];
+        assert_eq!(sequence.reduce(17, &terms), Some(17));
+        assert_eq!(sequence.reduce(i64::MAX, &terms), None);
+        assert_eq!(sequence.reduce(i64::MIN, &terms), None);
+        assert!(IntegerProgression::from_iterator(&IterState::Count {
+            index: 0,
+            count: i64::MAX,
+            current: 0,
+            step: 3,
+        })
+        .is_none());
+        let error =
+            run_test_source_error("sum = 0; for i in 10 step 9223372036854775807 { sum += i }");
+        assert!(error.message.contains("for count step overflow"));
+    }
+
+    /// Ensure the guard actually skips the body and jumps to the iterator cleanup.
+    #[test]
+    fn integer_guard_skips_only_proven_iterations() {
+        let mut chunk = compile_test_entry("sum = 1; for i in 100 { sum += i }; print sum");
+        let next = chunk
+            .code
+            .iter()
+            .position(|op| matches!(op, Instruction::IterNext { .. }))
+            .unwrap();
+        chunk.code[next + 1] = Instruction::Halt;
+        assert_eq!(Vm::new().run(&chunk).unwrap(), "4951");
+    }
+
+    /// Self-append reads the old value, calls keep left-to-right evaluation,
+    /// and assignment expressions still return a value even in the last statement.
+    #[test]
+    fn discarded_assignments_preserve_order_captures_and_results() {
+        let result = run_test_source(
+            r#"
+text = 'ab'
+saved = text
+text += text
+text += null
+text += empty
+assert(saved === 'ab' && text === 'ababnull')
+fn suffix() { text = 'changed'; '!' }
+text += suffix()
+assert(text === 'ababnull!')
+fn build(s) { fn append(x) { s += x; s }; append }
+append = build('a')
+assert(append('b') === 'ab' && append(3) === 'ab3')
+fn inc(n) { n += 2 }
+a = inc(3)
+a += (a = 9)
+false && (a = 0)
+true || (a = 0)
+assert(a === 14)
+obj = {key: 9}
+obj.key += 3
+items = [4, 6]
+assert(items[1] === 6 && items['1'] === 6 && items[-1] === empty)
+assert(items[7] === empty && obj.missing === empty)
+obj.key
+"#,
+        );
+        assert_eq!(result, Value::Int(12));
+        let missing = run_test_source_error("n = 1\nn += absent");
+        assert!(missing.message.contains("variable `absent` is undefined"));
+        assert_eq!(missing.span.unwrap().column, 6);
+    }
+
+    /// Fast leaf calls retain parameter, default and capture precedence. Failing
+    /// operations must rebuild their regular source context for diagnostics.
+    #[test]
+    fn scalar_leaf_calls_preserve_default_scope_and_diagnostics() {
+        assert_eq!(
+            run_test_source(
+                r#"
+base = 41
+fn outer(base) { fn plus(x) { base + x }; plus }
+fn add(x, y = 2) { x + y }
+fn offset(x) { x + 3 }
+fn read() { base }
+fn identity(x) { x }
+f = outer(5)
+arr = [1]
+assert(f(3) === 8 && f('x') === '5x')
+assert(add(5) === 7 && add(1.5, 2) === 3.5 && offset(2) === 5)
+assert(identity(arr) === arr && identity(null) === null && identity() === empty)
+read()
+"#
+            ),
+            Value::Int(41)
+        );
+        let error = run_test_source_error("fn divide(a, b) { a / b }\ndivide(1, 0)");
+        assert_eq!(error.function.as_deref(), Some("divide"));
+        assert_eq!(error.span.unwrap().line, 1);
+        assert!(error.message.contains("division by zero"));
     }
 
     /// Recursive calls and escaped captures remain independent after sequential frame reuse.

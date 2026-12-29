@@ -4,7 +4,8 @@
 //! it produces a compilation error with a source location.
 
 use crate::bytecode::{
-    Chunk, FunctionChunk, FunctionParam, Instruction, Register, SourceSpan, SymbolId,
+    BinaryOperand, Chunk, FunctionChunk, FunctionParam, Instruction, Register, SourceSpan,
+    SumInput, SumTerm, SymbolId,
 };
 use crate::lexer::TokenKind;
 use crate::parser::{Expr, MatchArm, PosExpr, Statement};
@@ -654,12 +655,87 @@ impl Compiler {
         })
     }
 
+    /// Returns true only for operands that cannot change a binding during evaluation.
+    /// Calls, templates, statement expressions and updates always retain source order.
+    fn pure_read(expr: &Expr) -> bool {
+        match expr {
+            Expr::Variable(_)
+            | Expr::Str(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Empty => true,
+            Expr::Binary(left, _, right) => {
+                Self::pure_read(&left.expr) && Self::pure_read(&right.expr)
+            }
+            Expr::ObjectProperty(items) => items.iter().all(|item| Self::pure_read(&item.expr)),
+            _ => false,
+        }
+    }
+
     /// Compiles a statement for its side effects and releases its temporary values.
     fn compile_statement(&mut self, statement: &Statement) -> Result<(), CompileError> {
         let first = self.next_register;
+        // An expression result can escape from a final block statement. Only
+        // this discarded-statement path may consume the assignment directly.
+        if let Statement::Expr(expr) = statement {
+            if let Expr::PlusAssign(left, right) = &expr.expr {
+                // A call, template, or nested assignment could change the binding.
+                // A simple value can be read first, including in "text += text".
+                if matches!(left.expr, Expr::Variable(_)) && Self::pure_read(&right.expr) {
+                    let AssignmentTarget::Binding { symbol, .. } =
+                        self.compile_assignment_target(left, Some("Compound assignment"))?
+                    else {
+                        unreachable!("a variable is a binding")
+                    };
+                    let rhs = self.compile_expr(right)?;
+                    self.emit_expr(Instruction::AddAssign { symbol, rhs }, left);
+                    self.next_register = first;
+                    return Ok(());
+                }
+            }
+        }
         self.compile_statement_inner(statement)?;
         if self.next_register == first + 1 {
-            self.emit_statement(Instruction::Pop { src: first }, statement);
+            // A short circuit or conditional may jump over its final store to
+            // the common Pop. Fuse only statements with an unconditional store.
+            let direct_store = match statement {
+                Statement::Let(..)
+                | Statement::Declare(..)
+                | Statement::Assign(..)
+                | Statement::Fn(..)
+                | Statement::Class(..) => true,
+                Statement::Expr(expr) => matches!(
+                    expr.expr,
+                    Expr::Assign(..)
+                        | Expr::PlusAssign(..)
+                        | Expr::MinusAssign(..)
+                        | Expr::MultiplyAssign(..)
+                        | Expr::DivideAssign(..)
+                        | Expr::ModuloAssign(..)
+                        | Expr::ShiftLeftAssign(..)
+                        | Expr::ShiftRightAssign(..)
+                        | Expr::BitAndAssign(..)
+                        | Expr::BitXorAssign(..)
+                        | Expr::BitOrAssign(..)
+                        | Expr::PrefixIncrement(..)
+                        | Expr::PrefixDecrement(..)
+                ),
+                _ => false,
+            };
+            let store = match self.chunk.code.last() {
+                Some(Instruction::StoreGlobal { symbol, src }) if direct_store && *src == first => {
+                    Some(*symbol)
+                }
+                _ => None,
+            };
+            if let Some(symbol) = store {
+                let last = self.chunk.code.len() - 1;
+                self.chunk.code[last] = Instruction::StoreMove { symbol, src: first };
+            } else {
+                self.emit_statement(Instruction::Pop { src: first }, statement);
+            }
             self.next_register = first;
         }
         debug_assert_eq!(self.next_register, first);
@@ -835,16 +911,7 @@ impl Compiler {
                     return self.compile_short_circuit_expr(left, &op.kind, right, expr);
                 }
                 let lhs = self.compile_expr(left)?;
-                let rhs = self.compile_expr(right)?;
-                self.emit_expr(
-                    Instruction::Binary {
-                        op: op.kind.clone(),
-                        lhs,
-                        rhs,
-                    },
-                    expr,
-                );
-                self.next_register = rhs;
+                self.compile_binary(lhs, op.kind.clone(), right, expr)?;
                 Ok(lhs)
             }
             Expr::Not(inner) => {
@@ -1383,6 +1450,101 @@ impl Compiler {
         Ok(target)
     }
 
+    /// Emits a guard once at loop entry. The original loop is always compiled
+    /// for validation, diagnostics, collections, and dynamic operand types.
+    fn emit_sum_guard(&mut self, key: &str, value: &str, body: &[Statement], span: &PosExpr) {
+        if body.is_empty() || body.len() > 16 || (key == value && !Self::is_discard_binding(key)) {
+            return;
+        }
+        let mut target = None;
+        let mut terms = Vec::new();
+        for statement in body {
+            let Statement::Expr(expression) = statement else {
+                return;
+            };
+            let (left, right, sign) = match &expression.expr {
+                Expr::PlusAssign(left, right) => (left, right, 1),
+                Expr::MinusAssign(left, right) => (left, right, -1),
+                _ => return,
+            };
+            let Expr::Variable(name) = &left.expr else {
+                return;
+            };
+            if name == key || name == value || target.is_some_and(|previous| previous != name) {
+                return;
+            }
+            target = Some(name);
+            if !Self::collect_sum_terms(&right.expr, key, value, sign, &mut terms) {
+                return;
+            }
+        }
+        if let Some(name) = target {
+            let symbol = self.chunk.symbols.intern(name);
+            self.emit_expr(Instruction::TrySum { symbol, terms }, span);
+        }
+    }
+
+    /// Accepts only literals, induction variables and pure linear combinations.
+    /// Refuse multiplication by zero because it could mask an overflowing subexpression.
+    fn collect_sum_terms(
+        expr: &Expr,
+        key: &str,
+        value: &str,
+        factor: i64,
+        terms: &mut Vec<SumTerm>,
+    ) -> bool {
+        if terms.len() >= 16 {
+            return false;
+        }
+        let (input, factor) = match expr {
+            Expr::Int(number) => (SumInput::One, factor.checked_mul(*number)),
+            Expr::Variable(name) if name == value && !Self::is_discard_binding(value) => {
+                (SumInput::Value, Some(factor))
+            }
+            Expr::Variable(name) if name == key && !Self::is_discard_binding(key) => {
+                (SumInput::Key, Some(factor))
+            }
+            Expr::Binary(left, op, right) => match op.kind {
+                TokenKind::Plus | TokenKind::Minus => {
+                    let sign = if matches!(op.kind, TokenKind::Minus) {
+                        -1
+                    } else {
+                        1
+                    };
+                    let Some(rhs_factor) = factor.checked_mul(sign) else {
+                        return false;
+                    };
+                    return Self::collect_sum_terms(&left.expr, key, value, factor, terms)
+                        && Self::collect_sum_terms(&right.expr, key, value, rhs_factor, terms);
+                }
+                TokenKind::Multiply => {
+                    let (inner, scale) = match (&left.expr, &right.expr) {
+                        (Expr::Int(n), inner) | (inner, Expr::Int(n)) => (inner, *n),
+                        _ => return false,
+                    };
+                    let Some(scaled) = factor.checked_mul(scale) else {
+                        return false;
+                    };
+                    return scaled != 0
+                        && Self::collect_sum_terms(inner, key, value, scaled, terms);
+                }
+                TokenKind::Modulo => match (&left.expr, &right.expr) {
+                    (Expr::Variable(name), Expr::Int(divisor))
+                        if name == value && !Self::is_discard_binding(value) && *divisor > 0 =>
+                    {
+                        (SumInput::Remainder(*divisor), Some(factor))
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(factor) = factor else { return false };
+        terms.push(SumTerm { input, factor });
+        true
+    }
+
     /// Compiles a `for key, value in iter { ... }` loop.
     ///
     /// VM handles array, object and string traversal in a unified manner through the two instructions `IterInit` / `IterNext`; only when
@@ -1418,6 +1580,7 @@ impl Compiler {
             );
         }
         let iterator = iterable;
+        self.emit_sum_guard(key, value, body, iter);
         let loop_start = self.chunk.code.len() as u32;
         let key_symbol = self.compile_for_binding_symbol(key, iter, "for key variable")?;
         let value_symbol = self.compile_for_binding_symbol(value, iter, "for value variable")?;
@@ -1467,6 +1630,7 @@ impl Compiler {
             },
             count,
         );
+        self.emit_sum_guard("", "", body, count);
         let loop_start = self.chunk.code.len() as u32;
         let iter_next = self.chunk.code.len();
         self.emit_expr(
@@ -1531,6 +1695,7 @@ impl Compiler {
             },
             span,
         );
+        self.emit_sum_guard(key, value, body, span);
         let loop_start = self.chunk.code.len() as u32;
         let key_symbol = self.compile_for_binding_symbol(key, span, "for interval key variable")?;
         let value_symbol = self.compile_for_binding_symbol(value, span, "for interval variable")?;
@@ -1646,6 +1811,16 @@ impl Compiler {
         };
         let object = self.compile_expr(first)?;
         for key_expr in rest {
+            let literal = match &key_expr.expr {
+                Expr::Str(key) => Some(Value::Str(key.clone())),
+                Expr::Int(index) => Some(Value::Int(*index)),
+                _ => None,
+            };
+            if let Some(literal) = literal {
+                let key = self.chunk.add_constant(literal);
+                self.emit_expr(Instruction::GetConstProperty { object, key }, key_expr);
+                continue;
+            }
             let key = self.compile_expr(key_expr)?;
             self.emit_expr(
                 Instruction::GetProperty {
@@ -1834,6 +2009,35 @@ impl Compiler {
         Ok(self.finish_assignment(&target_ref, src, target))
     }
 
+    /// Borrows immutable literals without a LoadConst, register or cleanup.
+    /// Mutable literals and expressions still evaluate exactly once into a temporary.
+    fn compile_binary(
+        &mut self,
+        lhs: Register,
+        op: TokenKind,
+        right: &PosExpr,
+        root: &PosExpr,
+    ) -> Result<(), CompileError> {
+        let literal = match &right.expr {
+            Expr::Int(n) => Some(Value::Int(*n)),
+            Expr::Float(n) => Some(Value::Float(*n)),
+            Expr::Str(text) => Some(Value::Str(text.clone())),
+            Expr::Bool(flag) => Some(Value::Bool(*flag)),
+            Expr::Null => Some(Value::Null),
+            Expr::Empty => Some(Value::Empty),
+            _ => None,
+        };
+        let rhs = if let Some(value) = literal {
+            BinaryOperand::Constant(self.chunk.add_constant(value))
+        } else {
+            let register = self.compile_expr(right)?;
+            self.next_register = register;
+            BinaryOperand::Register(register)
+        };
+        self.emit_expr(Instruction::Binary { op, lhs, rhs }, root);
+        Ok(())
+    }
+
     /// Compiles a compound assignment with its target pinned until writeback.
     fn compile_compound_assign(
         &mut self,
@@ -1844,7 +2048,6 @@ impl Compiler {
     ) -> Result<Register, CompileError> {
         let target = self.compile_assignment_target(left, Some("Compound assignment"))?;
         let current = self.emit_assignment_load(&target, left)?;
-        let value = self.compile_expr(right)?;
         let op = match expr {
             Expr::PlusAssign(_, _) => crate::lexer::TokenKind::Plus,
             Expr::MinusAssign(_, _) => crate::lexer::TokenKind::Minus,
@@ -1858,15 +2061,7 @@ impl Compiler {
             Expr::BitOrAssign(_, _) => crate::lexer::TokenKind::BitOr,
             _ => return Err(self.unsupported_expr(root)),
         };
-        self.emit_expr(
-            Instruction::Binary {
-                op,
-                lhs: current,
-                rhs: value,
-            },
-            root,
-        );
-        self.next_register = value;
+        self.compile_binary(current, op, right, root)?;
         self.emit_assignment_store(&target, current, left, false)?;
         Ok(self.finish_assignment(&target, current, root))
     }
@@ -2386,7 +2581,7 @@ mod tests {
         let sequential = "value = value + 1\n".repeat(2_048);
         let chunk = compile_test(&format!("fn add(value) {{\n{sequential}value\n}}\nadd(0)"));
         assert_eq!(chunk.register_count, 2);
-        assert_eq!(chunk.functions[0].chunk.register_count, 2);
+        assert_eq!(chunk.functions[0].chunk.register_count, 1);
         let (_, value) = Vm::new().run_with_value(&chunk).expect("script should run");
         assert_eq!(value, Value::Int(2_048));
     }

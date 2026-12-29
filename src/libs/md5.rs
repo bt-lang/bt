@@ -5,12 +5,13 @@
 
 use crate::value::Value;
 use md5::Context;
+use std::rc::Rc;
 
 /// MD5 digest object.
 #[derive(Clone)]
 pub struct BtMd5 {
-    /// The current summary context.
-    context: Context,
+    /// Immutable state shared by copies, forked on the next write.
+    context: Rc<Context>,
 }
 
 impl std::fmt::Debug for BtMd5 {
@@ -34,18 +35,25 @@ impl BtMd5 {
         if let Some(value) = args.first() {
             context.consume(value.to_string().as_bytes());
         }
-        Ok(Value::Md5(Self { context }))
+        Ok(Value::Md5(Self {
+            context: Rc::new(context),
+        }))
     }
 
     /// Dispatches an MD5 method.
     pub fn call_method(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
         match method {
-            "ok" => Ok(Value::Str(format!("{:x}", self.context.clone().finalize()))),
+            "ok" => Ok(Value::Str(format!(
+                "{:x}",
+                self.context.as_ref().clone().finalize()
+            ))),
             "write" => {
-                let mut next = self.context.clone();
+                let mut next = self.context.as_ref().clone();
                 let text = args.first().map(Value::to_string).unwrap_or_default();
                 next.consume(text.as_bytes());
-                Ok(Value::Md5(Self { context: next }))
+                Ok(Value::Md5(Self {
+                    context: Rc::new(next),
+                }))
             }
             _ => Err(format!("md5 has no method `{}`", method)),
         }

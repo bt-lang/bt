@@ -479,14 +479,14 @@ impl BtMysql {
             .first()
             .map(Value::to_string)
             .ok_or_else(|| "mysql() requires the DSN parameter".to_string())?;
-        Ok(Value::Mysql(Self {
+        Ok(Value::Mysql(Rc::new(Self {
             dsn,
             sql: String::new(),
             binds: Vec::new(),
             bind_rows: Vec::new(),
             batch_size: DEFAULT_BATCH_SIZE,
             workers: DEFAULT_MYSQL_WORKERS,
-        }))
+        })))
     }
 
     /// calls the MySQL method.
@@ -495,27 +495,27 @@ impl BtMysql {
             "query" => {
                 let mut next = self.clone();
                 next.sql = args.first().map(Value::to_string).unwrap_or_default();
-                Ok(Value::Mysql(next))
+                Ok(Value::Mysql(Rc::new(next)))
             }
             "bind" => {
                 let mut next = self.clone();
                 next.binds.extend(args);
-                Ok(Value::Mysql(next))
+                Ok(Value::Mysql(Rc::new(next)))
             }
             "binds" => {
                 let mut next = self.clone();
                 next.append_bind_rows(args)?;
-                Ok(Value::Mysql(next))
+                Ok(Value::Mysql(Rc::new(next)))
             }
             "batch" => {
                 let mut next = self.clone();
                 next.batch_size = Self::batch_arg(&args);
-                Ok(Value::Mysql(next))
+                Ok(Value::Mysql(Rc::new(next)))
             }
             "workers" => {
                 let mut next = self.clone();
                 next.workers = Self::workers_arg(&args);
-                Ok(Value::Mysql(next))
+                Ok(Value::Mysql(Rc::new(next)))
             }
             "begin" => self.begin(),
             "all" => self.all(),
@@ -2153,7 +2153,7 @@ mod tests {
         let Value::Mysql(mysql) = value else {
             panic!("The return value should be a MySQL object");
         };
-        mysql
+        Rc::unwrap_or_clone(mysql)
     }
 
     /// Get the MySQL transaction object from the method call return value.

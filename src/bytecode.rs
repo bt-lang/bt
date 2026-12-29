@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// This value invalidates in-process compilation caches. Increment it whenever the
 /// layout or semantics of `Instruction`, `Chunk`, the constant pool, or function
 /// blocks change, so long-running processes cannot reuse stale bytecode.
-pub const BYTECODE_FORMAT_VERSION: u32 = 3;
+pub const BYTECODE_FORMAT_VERSION: u32 = 4;
 
 /// Constant pool index.
 pub type ConstId = u32;
@@ -151,6 +151,11 @@ impl Chunk {
             .saturating_add(self.spans.capacity() * mem::size_of::<Option<SourceSpan>>())
             .saturating_add(self.functions.capacity() * mem::size_of::<FunctionChunk>())
             .saturating_add(self.local_symbols.capacity() * mem::size_of::<bool>());
+        for instruction in &self.code {
+            if let Instruction::TrySum { terms, .. } = instruction {
+                bytes = bytes.saturating_add(terms.capacity() * mem::size_of::<SumTerm>());
+            }
+        }
         for value in &self.constants {
             bytes = bytes.saturating_add(value.estimated_literal_heap_bytes());
         }
@@ -274,6 +279,37 @@ impl SymbolPool {
     }
 }
 
+/// Integer sequences that can be summed without enumerating a finite loop.
+#[derive(Debug, Clone, Copy)]
+pub enum SumInput {
+    /// A constant contribution on each iteration.
+    One,
+    /// The loop key, which is the ordinal for ranges and the value for counts.
+    Key,
+    /// The loop value, including its step and direction.
+    Value,
+    /// Remainders of the loop value by a positive literal divisor.
+    Remainder(i64),
+}
+
+/// One signed contribution to a side-effect-free integer reduction.
+#[derive(Debug, Clone, Copy)]
+pub struct SumTerm {
+    /// Sequence before scaling.
+    pub input: SumInput,
+    /// Signed multiplier, including the direction of the assignment.
+    pub factor: i64,
+}
+
+/// Right-hand operand of a binary operation.
+#[derive(Debug, Clone, Copy)]
+pub enum BinaryOperand {
+    /// A temporary consumed by the operation.
+    Register(Register),
+    /// An immutable literal read in place from the constant pool.
+    Constant(ConstId),
+}
+
 /// Bytecode instructions.
 #[derive(Debug, Clone)]
 pub enum Instruction {
@@ -318,6 +354,27 @@ pub enum Instruction {
         /// Source register.
         src: Register,
     },
+    /// Transfers a discarded assignment result directly into its binding.
+    StoreMove {
+        /// Destination binding.
+        symbol: SymbolId,
+        /// Consumed source register.
+        src: Register,
+    },
+    /// Adds a side-effect-free operand to a binding whose result is discarded.
+    AddAssign {
+        /// Binding read and written at this source location.
+        symbol: SymbolId,
+        /// Consumed right operand, evaluated before borrowing the binding.
+        rhs: Register,
+    },
+    /// Reads a literal property key directly from the constant pool.
+    GetConstProperty {
+        /// Receiver register replaced by the result.
+        object: Register,
+        /// Index of the immutable property key.
+        key: ConstId,
+    },
     /// Defines a constant binding.
     ///
     /// A constant may only be written once. Top-level constants go to the global constant table;
@@ -338,14 +395,14 @@ pub enum Instruction {
         /// Matches `symbols` and marks which bindings are constants.
         constants: Vec<bool>,
     },
-    /// Evaluates a binary operation, replacing the left operand and clearing the right.
+    /// Evaluates a binary operation, replacing the left operand and consuming any right temporary.
     Binary {
         /// Operator.
         op: TokenKind,
         /// Left operand and result register.
         lhs: Register,
-        /// Consumed right operand register.
-        rhs: Register,
+        /// Consumed register or borrowed literal.
+        rhs: BinaryOperand,
     },
     /// Replaces the pattern with its loose equality result while retaining the match target.
     MatchEqual {
@@ -461,6 +518,13 @@ pub enum Instruction {
         end: Option<Register>,
         /// Register where the positive integer step size is located.
         step: Register,
+    },
+    /// Attempts a checked reduction before the ordinary IterNext fallback.
+    TrySum {
+        /// The only binding updated by the loop body.
+        symbol: SymbolId,
+        /// Bounded linear combination of integer sequences.
+        terms: Vec<SumTerm>,
     },
     /// Reads the next item of the iterator and writes it to the loop variable.
     IterNext {

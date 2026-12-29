@@ -1,0 +1,9 @@
+// The next index depends on the previous result. Keep a real dispatch
+// workload alongside arithmetic loops that can be reduced to a sum.
+values = [3, 5, 13, 21, 34, 55, 89]
+total = 0
+for i in 100000 {
+    total += values[(total + i) % 7]
+}
+
+assert(total == 3399969, 'dynamic arithmetic benchmark failed')

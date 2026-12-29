@@ -124,6 +124,8 @@ pub struct InstanceObject {
 ///
 /// Mutable reference values use shared ownership so assignment follows familiar
 /// scripting-language object semantics without copying the underlying value.
+/// Keep large immutable builders behind shared pointers. Their inline size would
+/// otherwise be paid by every scalar, register, argument, and array element.
 #[derive(Debug, Clone)]
 pub enum Value {
     /// Explicit `null`, used for external nulls and failed conversions or parsing.
@@ -202,8 +204,8 @@ pub enum Value {
     Md5(BtMd5),
     /// Modbus RTU/TCP protocol auxiliary library object.
     Modbus(BtModbus),
-    /// MySQL standard library object.
-    Mysql(BtMysql),
+    /// SQL builder shared across reads without copying its query and binds.
+    Mysql(Rc<BtMysql>),
     /// MySQL transaction object.
     MysqlTransaction(BtMysqlTransaction),
     /// Network standard library object.
@@ -220,10 +222,10 @@ pub enum Value {
     NetWsServer(WsServerHandle),
     /// WebSocket connection object.
     NetWsSocket(WsSocketHandle),
-    /// Process standard library object.
-    Process(BtProcess),
-    /// HTTP request standard library object.
-    Reqwest(BtReqwest),
+    /// Process builder with shared child and pipe handles.
+    Process(Rc<BtProcess>),
+    /// HTTP request builder shared until a chained call creates a new configuration.
+    Reqwest(Rc<BtReqwest>),
     /// Device communication standard library object.
     Device(BtDevice),
     /// Background task object.
@@ -1083,14 +1085,52 @@ impl Value {
         }
     }
 
+    /// Copies only primitive values with no allocation, ownership or identity.
+    pub fn copy_scalar(&self) -> Option<Value> {
+        match self {
+            Self::Empty => Some(Self::Empty),
+            Self::Null => Some(Self::Null),
+            Self::Bool(value) => Some(Self::Bool(*value)),
+            Self::Int(value) => Some(Self::Int(*value)),
+            Self::Float(value) => Some(Self::Float(*value)),
+            _ => None,
+        }
+    }
+
+    /// Reuses an existing scalar slot or string buffer for discarded additions.
+    /// Other type pairs preserve the normal conversion and diagnostic paths.
+    pub fn try_add_in_place(&mut self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Str(text), Value::Str(suffix)) => text.push_str(suffix),
+            (
+                Value::Str(text),
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Empty | Value::Null,
+            ) => text.push_str(&other.to_string()),
+            (Value::Int(left), Value::Int(right)) => *left += right,
+            (Value::Float(left), Value::Float(right)) => *left += right,
+            _ => return false,
+        }
+        true
+    }
+
     /// Adds two values, concatenating them when either operand is a string.
     pub fn add(&self, other: &Value) -> Result<Value, String> {
-        if matches!(self, Value::Str(_)) || matches!(other, Value::Str(_)) {
-            return Ok(Value::Str(format!(
-                "{}{}",
-                self.to_string(),
-                other.to_string()
-            )));
+        match (self, other) {
+            (Value::Str(left), Value::Str(right)) => {
+                let mut text = String::with_capacity(left.len() + right.len());
+                text.push_str(left);
+                text.push_str(right);
+                return Ok(Value::Str(text));
+            }
+            (Value::Str(left), right) => {
+                return Ok(Value::Str(format!("{left}{}", right.to_string())))
+            }
+            (left, Value::Str(right)) => {
+                let mut text = left.to_string();
+                text.push_str(right);
+                return Ok(Value::Str(text));
+            }
+            _ => {}
         }
         if self.is_float_math(other) {
             Ok(Value::Float(self.as_f64()? + other.as_f64()?))
@@ -1266,6 +1306,14 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep uncommon library builders from inflating every register and collection element.
+    #[test]
+    fn value_fits_in_one_cache_line() {
+        let bytes = std::mem::size_of::<Value>();
+        println!("Value takes {bytes} bytes per slot");
+        assert!(bytes <= 64, "Value takes {bytes} bytes per slot");
+    }
 
     /// The variable default value should have an independent object after cloning to avoid the default value in the bytecode cache being polluted by the caller.
     #[test]

@@ -273,7 +273,7 @@ impl BtReqwest {
             .first()
             .map(Value::to_string)
             .ok_or_else(|| "reqwest() requires a URL argument".to_string())?;
-        Ok(Value::Reqwest(Self {
+        Ok(Value::Reqwest(Rc::new(Self {
             url,
             method: "GET".to_string(),
             headers: IndexMap::new(),
@@ -283,24 +283,38 @@ impl BtReqwest {
             proxy: None,
             cookie_store: false,
             redirect_policy: RedirectPolicyConfig::Default,
-        }))
+        })))
     }
 
     /// Dispatches an HTTP request-builder method.
     pub fn call_method(&self, method: &str, args: Vec<Value>) -> Result<Value, String> {
         match method {
-            "method" => Ok(Value::Reqwest(self.with_method(args.first()))),
-            "header" => self.with_header(&args).map(Value::Reqwest),
-            "cookie" => self.with_cookie(args.first()).map(Value::Reqwest),
-            "cookie_store" => Ok(Value::Reqwest(self.with_cookie_store(args.first()))),
-            "body" => Ok(Value::Reqwest(self.with_body(args.first()))),
-            "json" => Ok(Value::Reqwest(self.with_json(args.first()))),
-            "form" => self.with_form(args.first()).map(Value::Reqwest),
-            "multipart" => self.with_multipart(args.first()).map(Value::Reqwest),
-            "timeout" => Ok(Value::Reqwest(self.with_timeout(args.first()))),
-            "query" => Ok(Value::Reqwest(self.with_query(args.first()))),
-            "proxy" => Ok(Value::Reqwest(self.with_proxy(args.first()))),
-            "redirect_policy" => self.with_redirect_policy(args.first()).map(Value::Reqwest),
+            "method" => Ok(Value::Reqwest(Rc::new(self.with_method(args.first())))),
+            "header" => self.with_header(&args).map(Rc::new).map(Value::Reqwest),
+            "cookie" => self
+                .with_cookie(args.first())
+                .map(Rc::new)
+                .map(Value::Reqwest),
+            "cookie_store" => Ok(Value::Reqwest(Rc::new(
+                self.with_cookie_store(args.first()),
+            ))),
+            "body" => Ok(Value::Reqwest(Rc::new(self.with_body(args.first())))),
+            "json" => Ok(Value::Reqwest(Rc::new(self.with_json(args.first())))),
+            "form" => self
+                .with_form(args.first())
+                .map(Rc::new)
+                .map(Value::Reqwest),
+            "multipart" => self
+                .with_multipart(args.first())
+                .map(Rc::new)
+                .map(Value::Reqwest),
+            "timeout" => Ok(Value::Reqwest(Rc::new(self.with_timeout(args.first())))),
+            "query" => Ok(Value::Reqwest(Rc::new(self.with_query(args.first())))),
+            "proxy" => Ok(Value::Reqwest(Rc::new(self.with_proxy(args.first())))),
+            "redirect_policy" => self
+                .with_redirect_policy(args.first())
+                .map(Rc::new)
+                .map(Value::Reqwest),
             "send" => self.send(),
             _ => Err(format!("reqwest has no method `{}`", method)),
         }
@@ -848,7 +862,7 @@ mod tests {
     /// Creates a request builder for testing.
     fn reqwest_builder() -> BtReqwest {
         match BtReqwest::new(vec![Value::Str("https://example.com".to_string())]).unwrap() {
-            Value::Reqwest(request) => request,
+            Value::Reqwest(request) => Rc::unwrap_or_clone(request),
             other => panic!("expected Reqwest, received {}", other.type_name()),
         }
     }
