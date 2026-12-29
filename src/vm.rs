@@ -2545,8 +2545,15 @@ impl Vm {
                                 function.chunk.as_ref(),
                             );
                             Value::Closure(function_id, owner, Rc::new(captures))
-                        } else {
+                        } else if matches!(chunk.code.get(next_ip), Some(Instruction::Call {callee,..}) if callee==dst)
+                        {
+                            // An immediately invoked literal stays in this chunk.
                             Value::Function(function_id)
+                        } else {
+                            // An argument, return value or container can outlive this frame.
+                            // Bind once at creation, sharing one owner across the frame.
+                            let owner = chunk_owner.get_or_insert_with(|| Rc::new(chunk.clone()));
+                            Value::BoundFunction(function_id, Rc::clone(owner))
                         };
                         Self::write_register(&mut registers, *dst, value, ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
@@ -2772,6 +2779,40 @@ impl Vm {
                     Instruction::Call { dst, callee, args } => {
                         let callee =
                             Self::take_register(&mut registers, &mut origins, *callee, ip)?;
+                        // Only a resolved native constructor followed immediately by
+                        // a zero-argument read can discard its temporary date. Keep
+                        // shadowed functions and stored date values on normal dispatch.
+                        if args.is_empty()
+                            && matches!(&callee, Value::NativeFunction(name) if name=="date")
+                        {
+                            if let Some(stamp) = Self::timestamp_read(chunk, next_ip, *dst) {
+                                let call_ip = next_ip + 1;
+                                if BOUNDED {
+                                    if let Some(budget) = &budget {
+                                        budget
+                                            .check()
+                                            .map_err(|message| self.error(call_ip, message))?;
+                                    }
+                                }
+                                Self::write_register(
+                                    &mut registers,
+                                    *dst,
+                                    Value::Int(stamp),
+                                    call_ip,
+                                )?;
+                                let origin =
+                                    chunk.spans.get(call_ip).and_then(Option::as_ref).map(|_| {
+                                        ValueOrigin {
+                                            span: call_ip,
+                                            variable: None,
+                                            missing: false,
+                                        }
+                                    });
+                                Self::write_origin(&mut origins, *dst, origin, call_ip)?;
+                                ip = call_ip + 1;
+                                continue 'dispatch;
+                            }
+                        }
                         // The compiler places arguments in consecutive registers.
                         // Borrow them for common calls and consume them exactly once.
                         let value = if let Some(value) = self.register_call(
@@ -4018,6 +4059,23 @@ impl Vm {
             Value::ExtObject(_) => Err("extension object properties are read-only".to_string()),
             _ => Err("Only arrays and objects can write properties".to_string()),
         }
+    }
+
+    /// Check that the receiver is consumed in place. A method reference, an
+    /// explicit argument, or a calendar read still needs a full local date.
+    fn timestamp_read(chunk: &Chunk, start: usize, receiver: Register) -> Option<i64> {
+        let [Instruction::GetConstProperty { object, key }, Instruction::Call { dst, callee, args }, ..] =
+            chunk.code.get(start..)?
+        else {
+            return None;
+        };
+        if *object != receiver || dst != object || callee != object || !args.is_empty() {
+            return None;
+        }
+        let Value::Str(method) = chunk.constants.get(*key as usize)? else {
+            return None;
+        };
+        BtDate::current_timestamp(method)
     }
 
     /// Consume a consecutive argument range without a heap vector. The callee
@@ -10043,6 +10101,56 @@ print json([clean(a),length(a),f(),a,clean('   '),digits('abcdefghijkl')])
             assert_eq!(
                 vm.run(&chunk).unwrap().trim(),
                 r#"["STRASSE",7,"straße","  Straße  ","",2]"#
+            );
+        }
+    }
+
+    /// A top-level literal carries the defining function table even when
+    /// passed through another function, returned or read from a container.
+    #[test]
+    fn anonymous_arguments_keep_their_defining_chunk() {
+        let source = r#"
+fn dispatch(f, x) { f(x) }
+fn forward(f) { f }
+fn read(items) { let f=items[0]; f(11) }
+a=dispatch(fn(n){n+2}, 8)
+b=forward(fn(n){n*3})
+c=read([fn(n){n-3}])
+print json([a,b(4),c])
+"#;
+        let chunk = compile_test_entry(source);
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&chunk).unwrap().trim(), "[10,12,8]");
+    }
+
+    /// Direct clock reads keep units, lexical shadowing, stored instants,
+    /// escaped methods and ordinary local calendar dispatch intact.
+    #[test]
+    fn timestamps_preserve_calendar_and_dynamic_calls() {
+        let source = r#"
+fn read(date) { date().timestamp() }
+alias=date
+saved=date(100)
+method=saved.timestamp_micros
+before=date().timestamp()
+a=alias().timestamp_millis()
+b=date().timestamp_micros()
+c=date().timestamp_nanos()
+after=date().timestamp()
+assert(before<=a/1000 && a<=b/1000 && b<=c/1000 && c/1000000000<after+1)
+assert(date().millis()<1000 && date().micros()<1000000 && date().nanos()<1000000000)
+print json([method(),saved.timestamp(),date(42).timestamp(),read(fn(){saved}),date().year()>2000])
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(
+                vm.run(&chunk).unwrap().trim(),
+                r#"[100000000,100,42,100,true]"#
             );
         }
     }

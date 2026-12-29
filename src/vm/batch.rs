@@ -264,6 +264,13 @@ impl<'a> Batch<'a> {
                     _ => return None,
                 }))
             }
+            (StrictEqual | StrictNotEqual, _, Value::Null | Value::Empty) => {
+                let equal = matches!(
+                    (a, b),
+                    (Value::Null, Value::Null) | (Value::Empty, Value::Empty)
+                );
+                Some(Value::Bool(equal == matches!(op, StrictEqual)))
+            }
             (
                 Equal | NotEqual | StrictEqual | StrictNotEqual | Less | LessEqual | Greater
                 | GreaterEqual,
@@ -649,24 +656,35 @@ impl Vm {
             None,
             Some(captures),
         )?;
-        let mut output = Vec::with_capacity(if matches!(transform, Transform::Map) {
-            source.len()
-        } else {
-            0
+        // A filter can reject every row. Start small and reserve from the
+        // observed selectivity only once we have a useful sample.
+        let mut output = Vec::with_capacity(match transform {
+            Transform::Map => source.len(),
+            Transform::Filter => source.len().min(64),
+            Transform::Each => 0,
         });
         let budget = self.execution_budget.as_deref();
-        for item in source.iter() {
+        for (index, item) in source.iter().enumerate() {
             if let Some(b) = budget {
                 b.check().ok()?;
             }
             batch.run(item, budget)?;
-            let result = std::mem::replace(&mut batch.regs[*src as usize], Value::Empty);
+            let result = &mut batch.regs[*src as usize];
             if matches!(result, Value::NativeFunction(_)) {
                 return None;
             }
             match transform {
-                Transform::Map => output.push(result),
-                Transform::Filter if result.is_truthy() => output.push(item.clone()),
+                Transform::Map => output.push(std::mem::replace(result, Value::Empty)),
+                Transform::Filter if result.is_truthy() => {
+                    if output.len() == 64 {
+                        let estimate = source.len().saturating_mul(65) / (index + 1);
+                        output.reserve(estimate.saturating_sub(64).min(8192));
+                    }
+                    output.push(match item {
+                        Value::Object(obj) => Value::Object(Rc::clone(obj)),
+                        _ => item.clone(),
+                    });
+                }
                 _ => (),
             }
         }

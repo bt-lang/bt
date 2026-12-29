@@ -42,6 +42,23 @@ impl BtDate {
         Ok(Value::Date(date))
     }
 
+    /// Read the current instant when the temporary date cannot escape. Epoch
+    /// counts and fractional seconds are independent of the local zone, whose
+    /// Windows lookup can require a system call on every construction.
+    pub(crate) fn current_timestamp(method: &str) -> Option<i64> {
+        use chrono::Utc;
+        Some(match method {
+            "timestamp" => Utc::now().timestamp(),
+            "timestamp_millis" => Utc::now().timestamp_millis(),
+            "timestamp_micros" => Utc::now().timestamp_micros(),
+            "timestamp_nanos" => Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            "millis" => Utc::now().timestamp_subsec_millis().into(),
+            "micros" => Utc::now().timestamp_subsec_micros().into(),
+            "nanos" => Utc::now().timestamp_subsec_nanos().into(),
+            _ => return None,
+        })
+    }
+
     /// Dispatches a date-object method.
     ///
     /// Date-specific capabilities stay behind this dispatch table, so the VM only
