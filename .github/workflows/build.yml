@@ -358,7 +358,9 @@ jobs:
             find release-assets -maxdepth 2 -type f -print >&2
             exit 1
           fi
+          # This job downloads artifacts without checking out a Git working tree.
           gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
             "${archives[@]}" \
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
