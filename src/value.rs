@@ -47,6 +47,22 @@ use std::rc::Rc;
 /// current index, value, endpoint, and step, avoiding eager allocation for large ranges.
 #[derive(Debug, Clone, PartialEq)]
 pub enum IterState {
+    /// Snapshot an array once and generate numeric keys only when consumed.
+    Array {
+        /// Remaining values, with consumed slots cleared.
+        items: Vec<Value>,
+        /// Index of the next element.
+        index: usize,
+    },
+    /// Traverse a string without materializing individual characters up front.
+    Text {
+        /// Original string owned by the iterator.
+        text: String,
+        /// Byte offset of the next Unicode scalar.
+        offset: usize,
+        /// Zero-based character index exposed to BT.
+        index: usize,
+    },
     /// Materialized collection items as `(key, value)` pairs.
     Items {
         /// Expanded `(key, value)` item.
@@ -455,6 +471,19 @@ impl Value {
             Value::Iterator(state) => {
                 let state = state.borrow();
                 let state = match &*state {
+                    IterState::Array { items, index } => IterState::Array {
+                        items: items.iter().map(Value::clone_mutable_literal).collect(),
+                        index: *index,
+                    },
+                    IterState::Text {
+                        text,
+                        offset,
+                        index,
+                    } => IterState::Text {
+                        text: text.clone(),
+                        offset: *offset,
+                        index: *index,
+                    },
                     IterState::Items { items, index } => IterState::Items {
                         items: items
                             .iter()
@@ -601,6 +630,14 @@ impl Value {
                     return 0;
                 }
                 match &*state.borrow() {
+                    IterState::Text { text, .. } => text.capacity(),
+                    IterState::Array { items, .. } => {
+                        items
+                            .iter()
+                            .fold(items.capacity() * mem::size_of::<Value>(), |total, v| {
+                                total.saturating_add(v.estimated_literal_heap_bytes_inner(visited))
+                            })
+                    }
                     IterState::Items { items, .. } => items.iter().fold(
                         items.capacity() * mem::size_of::<(Value, Value)>(),
                         |total, (key, value)| {
@@ -702,6 +739,10 @@ impl Value {
                     return false;
                 }
                 match &*state.borrow() {
+                    IterState::Text { .. } => false,
+                    IterState::Array { items, .. } => items
+                        .iter()
+                        .any(|v| v.contains_reference_to_inner(target, visited)),
                     IterState::Items { items, .. } => items.iter().any(|(key, value)| {
                         key.contains_reference_to_inner(target, visited)
                             || value.contains_reference_to_inner(target, visited)

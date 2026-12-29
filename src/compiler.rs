@@ -680,6 +680,24 @@ impl Compiler {
         // An expression result can escape from a final block statement. Only
         // this discarded-statement path may consume the assignment directly.
         if let Statement::Expr(expr) = statement {
+            // The normal expression path still distinguishes prefix and postfix
+            // results, including implicit returns from the end of a block.
+            let step = match &expr.expr {
+                Expr::PrefixIncrement(x) | Expr::PostfixIncrement(x) => Some((x, 1)),
+                Expr::PrefixDecrement(x) | Expr::PostfixDecrement(x) => Some((x, -1)),
+                _ => None,
+            };
+            if let Some((inner, delta)) = step {
+                if matches!(inner.expr, Expr::Variable(_)) {
+                    let AssignmentTarget::Binding { symbol, .. } =
+                        self.compile_assignment_target(inner, Some("Increment or decrement"))?
+                    else {
+                        unreachable!("a variable is a binding")
+                    };
+                    self.emit_expr(Instruction::StepBinding { symbol, delta }, expr);
+                    return Ok(());
+                }
+            }
             if let Expr::PlusAssign(left, right) = &expr.expr {
                 // A call, template, or nested assignment could change the binding.
                 // A simple value can be read first, including in "text += text".
@@ -844,6 +862,9 @@ impl Compiler {
                 self.compile_for_destructure(label, names, iter, body)
             }
             Statement::While(label, condition, body) => {
+                if matches!(condition.expr, Expr::Binary(..)) {
+                    self.emit_expr(Instruction::TryIntegerLoop { end: 0 }, condition);
+                }
                 let loop_start = self.chunk.code.len() as u32;
                 let condition_register = self.compile_expr(condition)?;
                 let jump_to_end = self.emit_jump_if_false(condition_register, condition);
@@ -1450,6 +1471,16 @@ impl Compiler {
         Ok(target)
     }
 
+    /// A reduction takes priority. Otherwise try integer execution once before
+    /// the loop, keeping both the back edge and continue targets past the guard.
+    fn emit_loop_guard(&mut self, key: &str, value: &str, body: &[Statement], span: &PosExpr) {
+        let before = self.chunk.code.len();
+        self.emit_sum_guard(key, value, body, span);
+        if self.chunk.code.len() == before && !body.is_empty() {
+            self.emit_expr(Instruction::TryIntegerLoop { end: 0 }, span);
+        }
+    }
+
     /// Emits a guard once at loop entry. The original loop is always compiled
     /// for validation, diagnostics, collections, and dynamic operand types.
     fn emit_sum_guard(&mut self, key: &str, value: &str, body: &[Statement], span: &PosExpr) {
@@ -1580,7 +1611,7 @@ impl Compiler {
             );
         }
         let iterator = iterable;
-        self.emit_sum_guard(key, value, body, iter);
+        self.emit_loop_guard(key, value, body, iter);
         let loop_start = self.chunk.code.len() as u32;
         let key_symbol = self.compile_for_binding_symbol(key, iter, "for key variable")?;
         let value_symbol = self.compile_for_binding_symbol(value, iter, "for value variable")?;
@@ -1630,7 +1661,7 @@ impl Compiler {
             },
             count,
         );
-        self.emit_sum_guard("", "", body, count);
+        self.emit_loop_guard("", "", body, count);
         let loop_start = self.chunk.code.len() as u32;
         let iter_next = self.chunk.code.len();
         self.emit_expr(
@@ -1695,7 +1726,7 @@ impl Compiler {
             },
             span,
         );
-        self.emit_sum_guard(key, value, body, span);
+        self.emit_loop_guard(key, value, body, span);
         let loop_start = self.chunk.code.len() as u32;
         let key_symbol = self.compile_for_binding_symbol(key, span, "for interval key variable")?;
         let value_symbol = self.compile_for_binding_symbol(value, span, "for interval variable")?;
@@ -2393,6 +2424,13 @@ impl Compiler {
         let Some(context) = self.loop_stack.pop() else {
             return;
         };
+        if let Some(index) = context.continue_target.checked_sub(1) {
+            if let Some(Instruction::TryIntegerLoop { end }) =
+                self.chunk.code.get_mut(index as usize)
+            {
+                *end = break_target;
+            }
+        }
         for jump in context.breaks {
             self.patch_jump_to(jump, break_target);
         }

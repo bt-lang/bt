@@ -3,6 +3,8 @@
 //! Executes compiled chunks with register values, local slots, closure cells, and synchronous library dispatch.
 //! Web request frames add cooperative deadlines; ordinary CLI and desktop frames use the unchecked instruction loop.
 
+mod integer_loop;
+
 use crate::bytecode::{
     BinaryOperand, Chunk, FunctionChunk, FunctionParam, Instruction, Register, SourceSpan,
     SumInput, SumTerm, SymbolId, BYTECODE_FORMAT_VERSION,
@@ -2045,7 +2047,16 @@ impl Vm {
         let mut checkpoint = 0u8;
 
         'dispatch: while ip < chunk.code.len() {
-            self.current_span = chunk.spans.get(ip).cloned().flatten();
+            // Adjacent spans normally share the same file. Keep the existing
+            // strong reference rather than touching the atomic count on every op.
+            let span = chunk.spans.get(ip).and_then(Option::as_ref);
+            match (&mut self.current_span, span) {
+                (Some(old), Some(new)) if Arc::ptr_eq(&old.file, &new.file) => {
+                    old.line = new.line;
+                    old.column = new.column;
+                }
+                _ => self.current_span = span.cloned(),
+            }
             if BOUNDED {
                 // Check every 256 instructions and before calls. Nested frames check at entry,
                 // preventing recursion or short-loop calls from escaping the same deadline.
@@ -2215,28 +2226,35 @@ impl Vm {
                         Self::write_register(&mut registers, *pattern, value, ip)?;
                         Self::write_origin(&mut origins, *pattern, self.span_origin(ip), ip)?;
                     }
+                    Instruction::StepBinding { symbol, delta } => {
+                        let name = Self::symbol_name(chunk, *symbol, ip)?;
+                        let value = if let Some(slots) = locals
+                            .as_deref()
+                            .filter(|slots| Self::resolves_local(chunk, slots, *symbol))
+                        {
+                            slots
+                                .get(*symbol as usize)
+                                .and_then(LocalSlot::read)
+                                .unwrap_or(Value::Empty)
+                        } else {
+                            self.global_value_for_name(name)
+                                .or_else(|| Self::native_function(name))
+                                .or_else(|| Self::native_constant(name))
+                                .unwrap_or(Value::Empty)
+                        };
+                        let updated = self.increment_value(&value, *delta, ip)?;
+                        self.store_assignment_symbol(
+                            chunk,
+                            &mut chunk_owner,
+                            locals.as_deref_mut(),
+                            *symbol,
+                            updated,
+                            ip,
+                        )?;
+                    }
                     Instruction::Increment { dst, src, delta } => {
                         let current = Self::read_register(&registers, *src, ip)?;
-                        let value = match current {
-                            Value::Int(value) => Value::Int(
-                                value.checked_add(i64::from(*delta)).ok_or_else(|| {
-                                    self.error(
-                                        ip,
-                                        "increment or decrement causing integer overflow",
-                                    )
-                                })?,
-                            ),
-                            Value::Float(value) => Value::Float(*value + f64::from(*delta)),
-                            other => {
-                                return Err(self.error(
-                                    ip,
-                                    format!(
-                                        "auto-increment or auto-decrement only supports Int or Float, and the current value type is {}",
-                                        other.type_name()
-                                    ),
-                                ));
-                            }
-                        };
+                        let value = self.increment_value(current, *delta, ip)?;
                         Self::write_register(&mut registers, *dst, value, ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
@@ -2401,7 +2419,8 @@ impl Vm {
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
                     Instruction::IterInit { dst, iterable } => {
-                        let iterable = Self::read_register(&registers, *iterable, ip)?;
+                        let iterable =
+                            Self::take_register(&mut registers, &mut origins, *iterable, ip)?;
                         let state = Self::make_iterator(iterable)
                             .map_err(|message| self.error(ip, message))?;
                         Self::write_register(
@@ -2454,6 +2473,29 @@ impl Vm {
                             ip,
                         )?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
+                    }
+                    Instruction::TryIntegerLoop { end } => {
+                        if !BOUNDED {
+                            if let Some(writes) = self.integer_loop_writes(
+                                chunk,
+                                locals.as_deref(),
+                                &registers,
+                                ip,
+                                *end,
+                            ) {
+                                for (symbol, value) in writes {
+                                    self.store_assignment_symbol(
+                                        chunk,
+                                        &mut chunk_owner,
+                                        locals.as_deref_mut(),
+                                        symbol,
+                                        value,
+                                        ip,
+                                    )?;
+                                }
+                                next_ip = *end as usize;
+                            }
+                        }
                     }
                     Instruction::TrySum { symbol, terms } => {
                         // The guard is outside the back edge. A rejected guard
@@ -2535,18 +2577,31 @@ impl Vm {
                     Instruction::Call { dst, callee, args } => {
                         let callee =
                             Self::take_register(&mut registers, &mut origins, *callee, ip)?;
-                        let mut values = Vec::with_capacity(args.len());
-                        for arg in args {
-                            values.push(Self::take_register(
-                                &mut registers,
-                                &mut origins,
-                                *arg,
-                                ip,
-                            )?);
-                        }
-                        let value = match self.call_value(chunk, &callee, values, ip) {
-                            Ok(value) => value,
-                            Err(error) => break 'instruction Err(error),
+                        // The compiler places arguments in consecutive registers.
+                        // Borrow them for common calls and consume them exactly once.
+                        let value = if let Some(value) = self.register_call(
+                            chunk,
+                            &callee,
+                            args,
+                            &mut registers,
+                            &mut origins,
+                            ip,
+                        ) {
+                            value
+                        } else {
+                            let mut values = Vec::with_capacity(args.len());
+                            for arg in args {
+                                values.push(Self::take_register(
+                                    &mut registers,
+                                    &mut origins,
+                                    *arg,
+                                    ip,
+                                )?);
+                            }
+                            match self.call_value(chunk, &callee, values, ip) {
+                                Ok(value) => value,
+                                Err(error) => break 'instruction Err(error),
+                            }
                         };
                         Self::write_register(&mut registers, *dst, value, ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
@@ -3045,6 +3100,27 @@ impl Vm {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
+    }
+
+    /// Share checked increment semantics and diagnostics across both result modes.
+    fn increment_value(&self, current: &Value, delta: i8, ip: usize) -> Result<Value, VmError> {
+        Ok(match current {
+            Value::Int(value) => {
+                Value::Int(value.checked_add(i64::from(delta)).ok_or_else(|| {
+                    self.error(ip, "increment or decrement causing integer overflow")
+                })?)
+            }
+            Value::Float(value) => Value::Float(*value + f64::from(delta)),
+            other => {
+                return Err(self.error(
+                                    ip,
+                                    format!(
+                                        "auto-increment or auto-decrement only supports Int or Float, and the current value type is {}",
+                                        other.type_name()
+                                    ),
+                                ));
+            }
+        })
     }
 
     /// Performs binary operations.
@@ -3723,6 +3799,63 @@ impl Vm {
         }
     }
 
+    /// Avoid a heap argument vector when an array append or scalar leaf can
+    /// consume the caller's registers directly. Failed guards leave them intact.
+    fn register_call(
+        &self,
+        chunk: &Chunk,
+        callee: &Value,
+        args: &[Register],
+        registers: &mut [Value],
+        origins: &mut [Option<ValueOrigin>],
+        ip: usize,
+    ) -> Option<Value> {
+        if let Value::NativeMethod { receiver, name, .. } = callee {
+            if let (Value::Array(items), "push", [arg]) = (receiver.as_ref(), name.as_str(), args) {
+                let item = Self::take_register(registers, origins, *arg, ip).ok()?;
+                items.borrow_mut().push(item);
+                return Some(Value::Array(items.clone()));
+            }
+            return None;
+        }
+        let (function, captures) = self.scalar_target(chunk, callee, args.len())?;
+        let first = *args.first()? as usize;
+        if !args
+            .iter()
+            .enumerate()
+            .all(|(i, reg)| *reg as usize == first + i)
+        {
+            return None;
+        }
+        let range = first..first + args.len();
+        let values = registers.get_mut(range.clone())?;
+        let result = Self::scalar_leaf(function, values, captures)?;
+        values.fill_with(|| Value::Empty);
+        origins[range].fill(None);
+        Some(result)
+    }
+
+    /// Return the actual owner and capture table for a short scalar call.
+    /// Bounded request frames retain all call-entry budget checks.
+    fn scalar_target<'a>(
+        &self,
+        chunk: &'a Chunk,
+        callee: &'a Value,
+        count: usize,
+    ) -> Option<(&'a FunctionChunk, Option<&'a [Option<LocalCell>]>)> {
+        if self.execution_budget.is_some() || self.active_frames == 0 {
+            return None;
+        }
+        let (function, captures) = match callee {
+            Value::Function(id) => (chunk.functions.get(*id)?, None),
+            Value::BoundFunction(id, owner) => (owner.functions.get(*id)?, None),
+            Value::Closure(id, owner, cells) => (owner.functions.get(*id)?, Some(cells.as_slice())),
+            _ => return None,
+        };
+        (function.params.len() <= count && function.chunk.code.len() <= 5)
+            .then_some((function, captures))
+    }
+
     /// Calls a function value, borrowing its capture table when it has an enclosing scope.
     fn call_value(
         &mut self,
@@ -3969,6 +4102,23 @@ impl Vm {
                 let right = chunk.constants.get(*id as usize)?.copy_scalar()?;
                 Self::eval_binary(op, &left, &right).ok()
             }
+            [load, Instruction::Binary {
+                op,
+                lhs,
+                rhs: BinaryOperand::Constant(a),
+            }, Instruction::Binary {
+                op: second,
+                lhs: next,
+                rhs: BinaryOperand::Constant(b),
+            }, Instruction::Return { src }, Instruction::Halt]
+                if lhs == next && next == src =>
+            {
+                let value = operand(load, *lhs)?;
+                let a = chunk.constants.get(*a as usize)?.copy_scalar()?;
+                let b = chunk.constants.get(*b as usize)?.copy_scalar()?;
+                let result = Self::eval_binary(op, &value, &a).ok()?;
+                Self::eval_binary(second, &result, &b).ok()
+            }
             [left, right, Instruction::Binary {
                 op,
                 lhs,
@@ -4080,16 +4230,15 @@ impl Vm {
     /// Arrays use numeric indexes, objects use string keys, and strings are traversed by character.
     /// Integers produce lazy count iterators. Other values produce an empty iterator, preserving the
     /// language's permissive collection traversal semantics.
-    fn make_iterator(value: &Value) -> Result<IterState, String> {
+    fn make_iterator(value: Value) -> Result<IterState, String> {
         match value {
-            Value::Int(count) => Self::count_iterator_from_i64(*count),
-            Value::Array(values) => Ok(IterState::Items {
-                items: values
-                    .borrow()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| (Value::Int(index as i64), value.clone()))
-                    .collect(),
+            Value::Int(count) => Self::count_iterator_from_i64(count),
+            Value::Array(values) => Ok(IterState::Array {
+                // The loop may mutate the array. Preserve its entry snapshot but
+                // avoid allocating a second Value for each consecutive key.
+                items: Rc::try_unwrap(values)
+                    .map(RefCell::into_inner)
+                    .unwrap_or_else(|values| values.borrow().clone()),
                 index: 0,
             }),
             Value::Object(values) => Ok(IterState::Items {
@@ -4100,18 +4249,12 @@ impl Vm {
                     .collect(),
                 index: 0,
             }),
-            Value::Str(value) => Ok(IterState::Items {
-                items: value
-                    .chars()
-                    .enumerate()
-                    .map(|(index, ch)| (Value::Int(index as i64), Value::Str(ch.to_string())))
-                    .collect(),
+            Value::Str(text) => Ok(IterState::Text {
+                text,
+                offset: 0,
                 index: 0,
             }),
-            Value::Bytes(value) => Ok(IterState::Bytes {
-                data: value.clone(),
-                index: 0,
-            }),
+            Value::Bytes(data) => Ok(IterState::Bytes { data, index: 0 }),
             _ => Ok(IterState::Items {
                 items: Vec::new(),
                 index: 0,
@@ -4274,11 +4417,37 @@ impl Vm {
     /// Gets the next set of key/values from the iterator.
     fn next_iterator_item(state: &mut IterState) -> Result<Option<(Value, Value)>, String> {
         match state {
+            IterState::Text {
+                text,
+                offset,
+                index,
+            } => {
+                let Some(ch) = text[*offset..].chars().next() else {
+                    return Ok(None);
+                };
+                let key = *index;
+                *offset += ch.len_utf8();
+                *index += 1;
+                Ok(Some((Value::Int(key as i64), Value::Str(ch.to_string()))))
+            }
+            IterState::Array { items, index } => {
+                let Some(value) = items.get_mut(*index) else {
+                    return Ok(None);
+                };
+                let key = *index;
+                *index += 1;
+                Ok(Some((
+                    Value::Int(key as i64),
+                    std::mem::replace(value, Value::Empty),
+                )))
+            }
             IterState::Items { items, index } => {
                 if *index >= items.len() {
                     Ok(None)
                 } else {
-                    let item = items[*index].clone();
+                    // Each snapshot entry is yielded once. Move its owned strings
+                    // and handles instead of retaining an extra copy until loop exit.
+                    let item = std::mem::replace(&mut items[*index], (Value::Empty, Value::Empty));
                     *index += 1;
                     Ok(Some(item))
                 }
@@ -6017,18 +6186,24 @@ impl Vm {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| " ".to_string());
         let fill_len = target_len - current_len;
-        let mut filler = String::with_capacity(fill_len.saturating_mul(pad.len()));
-        while filler.chars().count() < fill_len {
-            filler.push_str(&pad);
+        // Count the pattern once. A partial UTF-8 repetition must end on a
+        // character boundary, and a long pattern must not inflate capacity.
+        let width = pad.chars().count();
+        let repeats = fill_len / width;
+        let tail = pad
+            .char_indices()
+            .nth(fill_len % width)
+            .map_or(0, |(i, _)| i);
+        let mut output = String::with_capacity(receiver.len() + repeats * pad.len() + tail);
+        if !left {
+            output.push_str(receiver);
         }
-        let filler = filler.chars().take(fill_len).collect::<String>();
-        let mut output = String::with_capacity(receiver.len() + filler.len());
+        for _ in 0..repeats {
+            output.push_str(&pad);
+        }
+        output.push_str(&pad[..tail]);
         if left {
-            output.push_str(&filler);
             output.push_str(receiver);
-        } else {
-            output.push_str(receiver);
-            output.push_str(&filler);
         }
         output
     }
@@ -6068,6 +6243,61 @@ impl Vm {
             }),
             _ => Value::Empty,
         }
+    }
+
+    /// Map or filter an array without snapshotting it when the callback is a
+    /// read-only scalar expression. On a miss, the general path still snapshots
+    /// before the first observable operation, including calls that mutate the array.
+    fn scalar_transform(
+        &self,
+        chunk: &Chunk,
+        callback: &Value,
+        receiver: &RefCell<Vec<Value>>,
+        filter: bool,
+    ) -> Option<Value> {
+        use Instruction::*;
+        let (mut function, mut captures) = self.scalar_target(chunk, callback, 1)?;
+        let target;
+        // An arrow that forwards its sole argument to a global leaf has no
+        // observable intermediate frame. Never forward a local or captured name.
+        if let [LoadGlobal { dst, symbol }, LoadGlobal {
+            dst: arg,
+            symbol: param,
+        }, Call {
+            dst: result,
+            callee,
+            args,
+        }, Return { src }, Halt] = function.chunk.code.as_slice()
+        {
+            if dst != callee
+                || result != src
+                || dst == arg
+                || args.as_slice() != [*arg]
+                || function.params.first()?.symbol != *param
+                || function.chunk.is_local(*symbol)
+                || captures
+                    .and_then(|c| c.get(*symbol as usize))
+                    .is_some_and(Option::is_some)
+            {
+                return None;
+            }
+            target = self.global_value_for_name(function.chunk.symbols.name(*symbol)?)?;
+            if !matches!(target, Value::BoundFunction(..) | Value::Closure(..)) {
+                return None;
+            }
+            (function, captures) = self.scalar_target(chunk, &target, 1)?;
+        }
+        let source = receiver.try_borrow().ok()?;
+        let mut output = Vec::with_capacity(if filter { 0 } else { source.len() });
+        for item in source.iter() {
+            let result = Self::scalar_leaf(function, std::slice::from_ref(item), captures)?;
+            if !filter {
+                output.push(result);
+            } else if result.is_truthy() {
+                output.push(item.clone());
+            }
+        }
+        Some(Value::Array(Rc::new(RefCell::new(output))))
     }
 
     /// Calls the array method.
@@ -6282,10 +6512,33 @@ impl Vm {
             "is_empty" => Ok(Value::Bool(receiver.borrow().is_empty())),
             "unique" => {
                 let values = receiver.borrow();
+                // Hash only types whose equality is exactly that of their Rust keys.
+                // Keep first-occurrence order, identity equality for reference values
+                // and the inexpensive linear path for small or heterogeneous inputs.
                 let mut output = Vec::with_capacity(values.len());
-                for value in values.iter() {
-                    if !output.contains(value) {
-                        output.push(value.clone());
+                if values.len() > 32 && values.iter().all(|v| matches!(v, Value::Int(_))) {
+                    let mut seen = HashSet::new();
+                    for value in values.iter() {
+                        if let Value::Int(n) = value {
+                            if seen.insert(*n) {
+                                output.push(Value::Int(*n));
+                            }
+                        }
+                    }
+                } else if values.len() > 32 && values.iter().all(|v| matches!(v, Value::Str(_))) {
+                    let mut seen = HashSet::new();
+                    for value in values.iter() {
+                        if let Value::Str(text) = value {
+                            if seen.insert(text.as_str()) {
+                                output.push(value.clone());
+                            }
+                        }
+                    }
+                } else {
+                    for value in values.iter() {
+                        if !output.contains(value) {
+                            output.push(value.clone());
+                        }
                     }
                 }
                 Ok(Value::Array(Rc::new(RefCell::new(output))))
@@ -6393,35 +6646,29 @@ impl Vm {
                     Ok(Value::Bool(false))
                 }
             }
-            "map" => {
+            "map" | "filter" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
+                let filter = name == "filter";
+                if let Some(result) = self.scalar_transform(chunk, &callback, receiver, filter) {
+                    return Ok(result);
+                }
                 let current = Value::Array(receiver.clone());
                 let source = receiver.borrow().clone();
-                let mut output = Vec::with_capacity(source.len());
+                let mut output = Vec::with_capacity(if filter { 0 } else { source.len() });
                 for (index, item) in source.into_iter().enumerate() {
-                    output.push(self.call_callback(
+                    let keep = filter.then(|| item.clone());
+                    let result = self.call_callback(
                         chunk,
                         &callback,
                         vec![item, Value::Int(index as i64), current.clone()],
                         ip,
-                    )?);
-                }
-                Ok(Value::Array(Rc::new(RefCell::new(output))))
-            }
-            "filter" => {
-                let callback = args.first().cloned().unwrap_or(Value::Empty);
-                let current = Value::Array(receiver.clone());
-                let source = receiver.borrow().clone();
-                let mut output = Vec::new();
-                for (index, item) in source.into_iter().enumerate() {
-                    let keep = self.call_callback(
-                        chunk,
-                        &callback,
-                        vec![item.clone(), Value::Int(index as i64), current.clone()],
-                        ip,
                     )?;
-                    if keep.is_truthy() {
-                        output.push(item);
+                    if let Some(original) = keep {
+                        if result.is_truthy() {
+                            output.push(original);
+                        }
+                    } else {
+                        output.push(result);
                     }
                 }
                 Ok(Value::Array(Rc::new(RefCell::new(output))))
@@ -9168,6 +9415,140 @@ mod tests {
         assert!(first[inner.symbols.id("later").unwrap() as usize].is_none());
         Vm::write_local(&mut locals, bound, Value::Int(7));
         assert_eq!(*cell.borrow(), Some(Value::Int(7)));
+    }
+
+    /// Check that eligible loops actually specialize and that exit values are
+    /// held privately until commit, even when the comparison bound changes.
+    #[test]
+    fn numeric_loop_plans_verify_types_and_compute_private_results() {
+        let chunk = compile_test_entry("while i < n { total += i % 5; i++; n-- }");
+        let (ip, end) = chunk
+            .code
+            .iter()
+            .enumerate()
+            .find_map(|(ip, op)| match op {
+                Instruction::TryIntegerLoop { end } => Some((ip, *end)),
+                _ => None,
+            })
+            .unwrap();
+        let mut vm = Vm::new();
+        vm.set_global("i", Value::Int(0));
+        vm.set_global("n", Value::Int(100));
+        vm.set_global("total", Value::Int(1));
+        let writes = vm.integer_loop_writes(&chunk, None, &[], ip, end).unwrap();
+        assert_eq!(vm.get_global("total"), Some(&Value::Int(1)));
+        assert_eq!(writes.len(), 3);
+        for (id, value) in writes {
+            let expected = if chunk.symbols.name(id) == Some("total") {
+                101
+            } else {
+                50
+            };
+            assert_eq!(value, Value::Int(expected));
+        }
+        vm.set_global("total", Value::Float(1.5));
+        assert!(vm.integer_loop_writes(&chunk, None, &[], ip, end).is_none());
+    }
+
+    /// Run a specialized loop and its unchanged generic back edge against fresh VMs.
+    /// Include observable state after the loop and late failures that force replay.
+    #[test]
+    fn numeric_loop_fallback_matches_generic_dispatch() {
+        for source in [
+            "x = 7; n = 90; while x < n { x += 3; n-- }; print json([x,n])",
+            "x = 0; while x > 1 { missing = 1; x-- }; print has_env('missing')",
+            "x = 1; total = 0; while x <= 99 { total += x * (x % 4); ++x }; print json([total,x])",
+            "x = 9007199254740992; while x < 9007199254740993 { x++ }; print x",
+            "arr = [2,5,3]; total = 6; for i in 70 { total += arr[(total + i) % 3] }; print json([total,i])",
+            "arr = [1,2,3,4,5,6,7,8,9,0.5]; total = 0; for i in 10 { total += arr[i] }; print total",
+            "fn calc(a,b) { b - a }; total = 0; for i in 15 { total = calc(total,i) }; print total",
+            "calls = 0; fn step(a,b) { calls++; a+b }; s=0; for i in 20 { s=step(s,i) }; print json([calls,s])",
+            "s = 'A'; for k,v in 16..2 step 2 { s += '京!' }; print json([k,v,s])",
+            "r = []; for k,v in 16..2 step 2 { r.push({a:v, b:k+1}) }; print json([k,v,r])",
+            "r = [7]; alias = r; for i in 12 { r.push(alias[i] + 1) }; print json(alias)",
+            "r = []; data = [1,2,3,4,5,6,7,8,'last']; for i in 9 { r.push(data[i]) }; print json(r)",
+            "r = []; for i in 20 { r.push({n:i, group:i%3}) }; r[5]={group:2,n:55}; s=0; for row in r { if row.group == 2 {s+=row.n} }; print json([s,row])",
+            "r = []; for i in 20 { r.push({n:i}) }; r[19]={n:1.5}; s=0; for row in r {s+=row.n}; print json([s,row])",
+            "text = 'A京😀Z'; s=0; for i in 12 { s += text.char_code_at(i%4) }; print s",
+            "s=0; for i in 51 { if i%3 == 1 {s+=i*i} }; print json([i,s])",
+            "s=0; i=0; while i < 90 { i++; if i%5 > 2 {s+=i} }; print json([i,s])",
+            "s=0; for x in [8,2,1,5,7,6,3,4,9] { if x>=4 {s+=x*2} }; print json([x,s])",
+            "s=0; for i in 20 { if i == 3 {continue}; if i == 9 {break}; s+=i }; print json([s,i])",
+        ] {
+            let mut chunk = compile_test_entry(source);
+            let optimized = Vm::new().run(&chunk).unwrap();
+            let mut guards = 0;
+            for (index, op) in chunk.code.iter_mut().enumerate() {
+                if matches!(op, Instruction::TryIntegerLoop { .. }) {
+                    *op = Instruction::Jump {target: (index + 1) as u32};
+                    guards += 1;
+                }
+            }
+            assert_ne!(guards, 0, "{source}");
+            assert_eq!(optimized, Vm::new().run(&chunk).unwrap(), "{source}");
+        }
+    }
+
+    /// A failed speculative read must not publish the successful prefix twice.
+    #[test]
+    fn numeric_loop_errors_preserve_partial_results_and_spans() {
+        let chunk = compile_test_entry("total = 0\nfor i in 20 {\n total += 11 % (8-i)\n}");
+        let mut vm = Vm::new();
+        let err = vm.run(&chunk).unwrap_err();
+        assert!(err.message.contains("modulo by zero"));
+        assert_eq!(err.span.unwrap().line, 3);
+        assert_eq!(vm.get_global("i"), Some(&Value::Int(8)));
+        assert_eq!(
+            vm.get_global("total"),
+            Some(&Value::Int((1..=8).map(|v| 11 % v).sum()))
+        );
+        let err = run_test_source_error("x = 9223372036854775807\nx++");
+        assert!(err.message.contains("overflow"));
+        assert_eq!(err.span.unwrap().line, 2);
+        assert_eq!(
+            run_test_source(
+                "fn old(x) { x++ }; fn new_value(x) { ++x }; json([old(1),new_value(1)])"
+            ),
+            Value::Str("[1,2]".into())
+        );
+    }
+
+    /// Check snapshot semantics and callback fallback on captures and mutations.
+    #[test]
+    fn fast_collections_keep_order_identity_and_side_effects() {
+        assert_eq!(
+            run_test_source(
+                r#"
+items = [1,2,3]
+seen = []
+for v in items { seen.push(v); items.clear() }
+assert(seen.join(',') == '1,2,3')
+text = 'a京😀'
+chars = []
+for k,c in text { chars.push([k,c]); text = '' }
+assert(chars[2][0] == 2 && chars[2][1] == '😀')
+fn make(base) { return fn(x) { x + base } }
+add = make(2)
+mapped = seen.map(x -> add(x)).filter(x -> x % 2 == 1)
+assert(mapped.join(',') == '3,5')
+calls = 0
+fn mutate(x) { calls++; seen.push(4); x }
+seen.map(x -> mutate(x))
+assert(calls == 3 && seen.len() == 6)
+keys = []
+nums = []
+for i in 99 { keys.push('k' + (i%4)); nums.push(i%5) }
+assert(keys.unique().join(',') == 'k0,k1,k2,k3')
+assert(nums.unique().join(',') == '0,1,2,3,4')
+obj = {}
+assert([1,'1',obj,obj,null,empty].unique().len() == 5)
+assert('x'.pad_start(6,'京😀') == '京😀京😀京x')
+assert('xy'.pad_end(4,'abcdef') == 'xyab')
+json([calls, nums.len(), chars.len()])
+"#
+            ),
+            Value::Str("[3,99,3]".into())
+        );
     }
 
     /// Compare the guarded loop with the same compiled fallback, including the

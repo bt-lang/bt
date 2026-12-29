@@ -69,6 +69,18 @@ debug = 0
 lto = false
 incremental = true
 
+# Use optimized VM code and compact dependencies for local performance comparisons.
+[profile.perf]
+inherits = "dev"
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+strip = true
+codegen-units = 16
+
+[profile.perf.package."*"]
+opt-level = "s"
+
 # Favor a compact release binary.
 [profile.release]
 opt-level = "z"          # Optimize for size (s or z; z is more aggressive).

@@ -6,6 +6,7 @@
 
 ## 必需工具
 
+- Python 3.9 或更高版本，用于 CLI 输出检查。
 - Stable Rust 及当前发布平台需要的 target。
 - `cargo-about` 0.9.2：
 
@@ -92,15 +93,21 @@ powershell -ExecutionPolicy Bypass -File tools/quality/run-longrun.ps1 -Build -D
 
 [English](release-gate.md)
 
+## 语言回归检查
+
+在 Windows 上运行 `python tools/quality/verify-language.py --bt target/perf/bt.exe` 检查指定的可执行文件。Linux 和 macOS 使用 `python3` 并去掉 `.exe`。本地发布门禁和各平台构建都会用实际发布的 CLI 执行这项检查，即使跳过示例或性能测试也会执行。
+
+`tests/test.bt` 使用固定输入和本地加载文件测试语言语法及核心方法。检查器会将标准输出与 `tests/test.expected.txt`（UTF-8、LF）逐字节比较，遇到标准错误输出、非零退出码或超时会失败，也会对照虚拟机的方法清单检查用例遗漏。输出一致只能说明已执行的用例通过，错误场景和外部资源仍需独立测试。主动调整行为时应审核两个文件的对应行并一起提交。检查器不会自动更新预期输出。
+
 ## 本地性能迭代
 
-普通性能开发使用增量开发构建，只有明确要求发布新版本时才使用 release 构建。对照必须使用同一构建配置、机器、负载和并发数，并保留两个可执行文件的哈希及 JSON 报告。开发构建耗时不能推算生产吞吐量。基准脚本默认使用 `target/debug/bt`，`-Build` 执行 `cargo build --locked --bin bt`；正式发布门禁仍显式传入 release 可执行文件。
+运行 `cargo build --locked --profile perf --bin bt` 构建优化后的性能测试 CLI，向基准脚本传入 `-BtPath target/perf/bt.exe`。这个增量配置对虚拟机优先优化速度，对依赖优先优化体积。release 配置仅用于正式发布。对照必须使用同一构建配置、机器、负载和并发数，并保留两个可执行文件的哈希及 JSON 报告。开发构建耗时不能推算生产吞吐量。基准脚本默认使用 `target/perf/bt`，`-Build` 执行 `cargo build --locked --profile perf --bin bt`；正式发布门禁仍显式传入 release 可执行文件。
 
 ```powershell
 tools/quality/run-benchmarks.ps1 -SelfTest
 tools/quality/run-benchmarks.ps1 -Build -Iterations 7 -WebConcurrency 1 -Output target/quality/performance-serial.json
 tools/quality/run-benchmarks.ps1 -Iterations 7 -WebConcurrency 16 -WebRequests 1000 -Output target/quality/performance-concurrent.json
-python tools/quality/verify-web-deadlines.py --bt target/debug/bt.exe
+python tools/quality/verify-web-deadlines.py --bt target/perf/bt.exe
 ```
 
-Unix 的验收可执行文件路径为 `target/debug/bt`。`WebConcurrency` 默认为 `1`，范围为 `1..256`；`WebRequests` 是全部并发请求的总数。Web 延迟样本记录单次请求，吞吐量使用完成请求数除以包含客户端测试开销的整个测量窗口耗时；CLI 耗时包含启动、编译和执行。`total_operations`、`total_elapsed_ms`、`web_concurrency` 和 `bt_sha256` 用于复核结果。任何 HTTP 错误都会让基准失败，不计入成功吞吐量。旧版 Web 吞吐计算会把结果乘以请求数，因此不能直接对比旧吞吐数值。
+Unix 的验收可执行文件路径为 `target/perf/bt`。`WebConcurrency` 默认为 `1`，范围为 `1..256`；`WebRequests` 是全部并发请求的总数。Web 延迟样本记录单次请求，吞吐量使用完成请求数除以包含客户端测试开销的整个测量窗口耗时；CLI 耗时包含启动、编译和执行。`total_operations`、`total_elapsed_ms`、`web_concurrency` 和 `bt_sha256` 用于复核结果。任何 HTTP 错误都会让基准失败，不计入成功吞吐量。旧版 Web 吞吐计算会把结果乘以请求数，因此不能直接对比旧吞吐数值。

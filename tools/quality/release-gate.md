@@ -7,6 +7,7 @@ publication.
 
 ## Required tools
 
+- Python 3.9 or later for the CLI output check.
 - Stable Rust with the targets needed by the selected release platform.
 - `cargo-about` 0.9.2, installed with:
 
@@ -99,15 +100,21 @@ artifact and must not be committed.
 
 [Simplified Chinese](release-gate.zh-CN.md)
 
+## Language regression check
+
+Run `python tools/quality/verify-language.py --bt target/perf/bt.exe` to check a specific Windows binary. On Linux and macOS use `python3` and omit `.exe`. Both the local release gate and each platform build run this check with the actual release CLI, even if examples or benchmarks are skipped.
+
+`tests/test.bt` exercises language syntax and core methods using fixed inputs and local include fixtures. The checker compares stdout byte for byte against `tests/test.expected.txt` (UTF-8, LF), rejects stderr, nonzero status and timeouts, and checks the VM method lists for missing cases. A matching transcript only covers the cases exercised. Keep error tests and integration tests for external resources separate. When behavior changes intentionally, review the affected lines in both files and commit them together. The checker never updates expected output.
+
 ## Local performance iteration
 
-Use the incremental development build for ordinary performance work; reserve release builds for explicitly requested version releases. Compare the same profile, machine, workload and concurrency, and keep both executable hashes and JSON reports. Development timings do not predict production throughput. The benchmark script defaults to `target/debug/bt`; `-Build` runs `cargo build --locked --bin bt`. Formal release gates continue to pass the release executable explicitly.
+Build the optimized performance CLI with `cargo build --locked --profile perf --bin bt` and pass `-BtPath target/perf/bt.exe` to the benchmark script. This incremental profile optimizes the VM for speed and dependencies for size. Keep the release profile for formal releases. Compare the same profile, machine, workload and concurrency, and keep both executable hashes and JSON reports. Development timings do not predict production throughput. The benchmark script defaults to `target/perf/bt`; `-Build` runs `cargo build --locked --profile perf --bin bt`. Formal release gates continue to pass the release executable explicitly.
 
 ```powershell
 tools/quality/run-benchmarks.ps1 -SelfTest
 tools/quality/run-benchmarks.ps1 -Build -Iterations 7 -WebConcurrency 1 -Output target/quality/performance-serial.json
 tools/quality/run-benchmarks.ps1 -Iterations 7 -WebConcurrency 16 -WebRequests 1000 -Output target/quality/performance-concurrent.json
-python tools/quality/verify-web-deadlines.py --bt target/debug/bt.exe
+python tools/quality/verify-web-deadlines.py --bt target/perf/bt.exe
 ```
 
-Use `target/debug/bt` for the acceptance executable on Unix. `WebConcurrency` defaults to `1` and accepts `1..256`; `WebRequests` counts all requests across workers. Web latency samples measure individual requests; throughput divides completed requests by the complete measured wall-time window, including client harness overhead. CLI timings include startup, compilation and execution. `total_operations`, `total_elapsed_ms`, `web_concurrency` and `bt_sha256` make reports auditable. Any HTTP error fails the benchmark instead of being counted as successful throughput. The old Web throughput calculation multiplied results by the request count; older throughput values are not comparable.
+Use `target/perf/bt` for the acceptance executable on Unix. `WebConcurrency` defaults to `1` and accepts `1..256`; `WebRequests` counts all requests across workers. Web latency samples measure individual requests; throughput divides completed requests by the complete measured wall-time window, including client harness overhead. CLI timings include startup, compilation and execution. `total_operations`, `total_elapsed_ms`, `web_concurrency` and `bt_sha256` make reports auditable. Any HTTP error fails the benchmark instead of being counted as successful throughput. The old Web throughput calculation multiplied results by the request count; older throughput values are not comparable.

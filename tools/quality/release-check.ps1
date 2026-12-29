@@ -70,6 +70,10 @@ try {
 
     $debugBt = Join-Path $RepoRoot ("target/debug/bt" + $ExeSuffix)
     $releaseBt = Join-Path $RepoRoot ("target/release/bt" + $ExeSuffix)
+    Invoke-GateCommand -Title "CLI language output" -Command {
+        $python = if ($env:OS -eq "Windows_NT") { "python" } else { "python3" }
+        & $python tools/quality/verify-language.py --bt $releaseBt
+    }
     if (-not $SkipExamples) {
         Invoke-GateCommand -Title "critical example regressions" -Command { tools/quality/run-examples.ps1 -BtPath $debugBt }
     }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// This value invalidates in-process compilation caches. Increment it whenever the
 /// layout or semantics of `Instruction`, `Chunk`, the constant pool, or function
 /// blocks change, so long-running processes cannot reuse stale bytecode.
-pub const BYTECODE_FORMAT_VERSION: u32 = 4;
+pub const BYTECODE_FORMAT_VERSION: u32 = 5;
 
 /// Constant pool index.
 pub type ConstId = u32;
@@ -518,6 +518,18 @@ pub enum Instruction {
         end: Option<Register>,
         /// Register where the positive integer step size is located.
         step: Register,
+    },
+    /// Increment a variable when neither the new nor the previous value escapes.
+    StepBinding {
+        /// Writable variable in the current scope.
+        symbol: SymbolId,
+        /// One for increment, negative one for decrement.
+        delta: i8,
+    },
+    /// Attempt to execute a straight-line numeric loop in private integer slots.
+    TryIntegerLoop {
+        /// The original loop's exit, immediately after the back edge.
+        end: u32,
     },
     /// Attempts a checked reduction before the ordinary IterNext fallback.
     TrySum {

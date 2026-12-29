@@ -239,6 +239,12 @@ jobs:
         if: matrix.platform == 'linux'
         run: cargo build --locked --release --target x86_64-unknown-linux-musl --no-default-features --features extensions --bin bt
 
+      - name: Check CLI language output
+        shell: pwsh
+        run: |
+          $python = if ($IsWindows) { "python" } else { "python3" }
+          & $python tools/quality/verify-language.py --bt '${{ matrix.bt_path }}'
+
       - name: Build bt-app and verify portable source paths
         shell: pwsh
         run: ./tools/quality/build-desktop-release.ps1

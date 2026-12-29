@@ -1,0 +1,282 @@
+// Deterministic CLI regression cases. Each line reports an observed result.
+// Keep the labels stable and review the expected file independently of this program.
+echo 'syntax.echo ok'
+fn show(label, result) {
+    print label
+    print ' '
+    println json(result)
+}
+
+// Literals, declarations, conversions, destructuring, templates and imports.
+LIMIT = 12
+unused_a unused_b
+let local_value = 3
+(a b c) = [1 2]
+record = {name: 'BT', answer: 42, absent: null}
+(name answer absent missing) = record
+use record{answer}
+use {imported: 7}
+show('syntax.bindings', [LIMIT, local_value, a, b, is_empty(c), is_empty(unused_a), is_empty(unused_b), name, answer, imported])
+show('syntax.missing', [is_null(absent), is_empty(missing), is_empty(unknown_name), is_empty(record.unknown), is_empty([1][4]), is_empty('x'[5]), empty === null])
+show('syntax.literals', [true, false, null, empty, -5, 1.25, 'hello', "BT", `hello ${name} ${answer + 1}`])
+print 'syntax.empty '
+println empty
+print 'syntax.null '
+println null
+show('syntax.convert', [int('12'), string(7), number('1.25'), is_null(number('bad')), is_null('{'.parse_json()), type(1), type(1.25)])
+show('syntax.arithmetic', [2 + 3 * 4, (2 + 3) * 4, 10 - 4, 9 / 2, 10 % 4, -3 + 2, 'a' + 4])
+show('syntax.comparison', [1 < 2, 2 <= 2, 3 > 1, 4 >= 5, 1 == '1', 2 != 1, 1 === '1', 1 !== '1', !false])
+show('syntax.bitwise', [5 & 3, 5 | 2, 5 ^ 3, ~2, 3 << 2, 16 >> 2])
+flag = 0
+false && (flag = 1)
+true || (flag = 2)
+show('syntax.short_circuit', [flag, false || 7, true && 9, empty ?? 4, null ?? 5, 0 ?? 6])
+x = 5
+show('syntax.assignment', [(x += 3), (x -= 1), (x *= 2), (x /= 2), (x %= 3)])
+x = 3
+show('syntax.bit_assignment', [(x <<= 2), (x >>= 1), (x &= 3), (x ^= 1), (x |= 4)])
+x = 2
+show('syntax.increment', [x++, ++x, x--, --x, x])
+pair = [1, 2]
+pair[0] += 5
+record.answer++
+show('syntax.fields', [pair, record.answer, (x = 9), (1, 2, x)])
+
+// Functions, implicit and explicit returns, closures, methods and flow control.
+fn sum2(a, b = 4) { a + b }
+fn argument(x) { x }
+fn counter(start) { return fn(delta) { start += delta; start } }
+next = counter(5)
+fn factorial(n) { if n <= 1 { return 1 }; n * factorial(n - 1) }
+show('syntax.function', [sum2(3), sum2(3, 5), is_empty(argument()), factorial(5), next(2), next(3)])
+class Box {
+    value: 0
+    new(n = 1) { this.value = n; this }
+    pub add(n) { this.value += n; this }
+    pub read() { this.value }
+}
+box = Box::new(2).add(3).add(7)
+show('syntax.class', [box.read(), Box::new().read()])
+choice = if false { 'bad' } else if true { 'ok' } else { 'bad' }
+hit = match answer { 1 => 'one', 42 => 'answer', _ => 'other' }
+miss = match 7 { 1 => 'one' }
+show('syntax.branch', [choice, hit, is_empty(miss)])
+try { throw {code: 17} } catch err { show('syntax.throw', err.code) }
+trace = []
+for 2 { trace.push('count') }
+for i in 3 step 2 { trace.push(i) }
+for k, v in 5..1 step 2 { trace.push([k, v]) }
+for i in ..2 { trace.push(i) }
+for i in 7.. { trace.push(i); if i == 8 { break } }
+for (n m) in [{n: 3, m: 4}] { trace.push(n + m) }
+for k, v in {a: 1, b: 2} { trace.push([k, v]) }
+for k, v in 'A京😀' { trace.push([k, v]) }
+for :outer i in 3 {
+    loop {
+        if i == 0 { continue :outer }
+        trace.push(i)
+        break :outer
+    }
+}
+for { trace.push('end'); break }
+show('syntax.iteration', trace)
+x = 0
+total = 0
+while x < 12 { total += x % 5; x++ }
+data = [5, 3, 1]
+for i in 15 { total += data[(total + i) % 3] }
+for i in 10 { total = sum2(total, i) }
+show('syntax.loop_state', [x, i, total])
+includes = 0
+inc_value = include('fixture.bt')
+include_once 'fixture.bt'
+include_once './fixture.bt'
+show('syntax.include', [inc_value, includes])
+
+// All number and string prototype methods.
+show('number.len', (123).len())
+show('number.to_number', (42).to_number())
+show('number.to_string', (42).to_string())
+show('number.to_fixed', (1.25).to_fixed(3))
+show('number.to_radix', (255).to_radix(16))
+show('number.to_exponential', (125).to_exponential(2))
+show('number.to_char', (20140).to_char())
+show('number.is_int', (3).is_int())
+show('number.is_float', (3.5).is_float())
+show('number.is_finite', (1.5).is_finite())
+text = 'A京😀BT京'
+show('string.len', text.len())
+show('string.trim', ' ab '.trim())
+show('string.trim_start', ' ab '.trim_start())
+show('string.trim_end', ' ab '.trim_end())
+show('string.char_at', text.char_at(2))
+show('string.char_code_at', text.char_code_at(1))
+show('string.parse_json', '{"a":[1],"x":null}'.parse_json())
+show('string.parse_radix_int', 'ff'.parse_radix_int(16))
+show('string.parse_radix_str', '42 54'.parse_radix_str(16))
+show('string.concat', 'A'.concat('B', 'C'))
+show('string.ends_with', text.ends_with('京'))
+show('string.contains', text.contains('BT'))
+show('string.index_of', text.index_of('京'))
+show('string.last_index_of', text.last_index_of('京'))
+show('string.repeat', 'ab'.repeat(3))
+show('string.replace', 'ababa'.replace('a', 'x'))
+show('string.replace_all', 'ababa'.replace_all('a', 'x'))
+show('string.search', text.search('BT'))
+show('string.match', text.match('BT'))
+show('string.slice', text.slice(1, 4))
+show('string.split', 'a,b,c'.split(','))
+show('string.starts_with', text.starts_with('A'))
+show('string.substr', text.substr(1, 2))
+show('string.to_lowercase', 'Bt'.to_lowercase())
+show('string.to_uppercase', 'Bt'.to_uppercase())
+show('string.to_number', '12.5'.to_number())
+show('string.to_string', text.to_string())
+show('string.pad_start', 'x'.pad_start(4, '京😀'))
+show('string.pad_end', 'x'.pad_end(6, 'ab'))
+
+// Every array method, including return values and the effects of mutation.
+xs = [3, 1, 2, 1]
+show('array.len', xs.len())
+show('array.to_string', xs.to_string())
+show('array.join', xs.join('|'))
+show('array.push', [1].push(2, 3))
+show('array.pop', [1, 2].pop())
+show('array.first', xs.first())
+show('array.last', xs.last())
+show('array.at', xs.at(-2))
+show('array.shift', [1, 2].shift())
+show('array.unshift', [2, 3].unshift(1))
+show('array.reverse', [1, 2, 3].reverse())
+show('array.slice', xs.slice(1, 3))
+show('array.concat', xs.concat([5, 6]))
+show('array.contains', xs.contains(2))
+show('array.index_of', xs.index_of(1))
+show('array.last_index_of', xs.last_index_of(1))
+show('array.keys', xs.keys())
+show('array.values', xs.values())
+show('array.clone', xs.clone())
+show('array.entries', xs.entries())
+show('array.delete', [1, 2, 3].delete(1))
+show('array.clear', [1].clear())
+show('array.is_empty', [].is_empty())
+show('array.insert', [1, 3].insert(1, 2))
+show('array.remove_at', [1, 2, 3].remove_at(1))
+show('array.unique', xs.unique())
+show('array.chunk', xs.chunk(3))
+seen = []
+xs.each(fn(v, k) { seen.push([k, v]) })
+show('array.each', seen)
+show('array.sort', [3, 1, 2].sort())
+ys = [1, 2, 3]
+show('array.splice', [ys.splice(1, 1, 5, 7), ys])
+show('array.find', xs.find(v -> v < 3))
+show('array.find_index', xs.find_index(v -> v == 1))
+show('array.find_last', xs.find_last(v -> v > 1))
+show('array.find_last_index', xs.find_last_index(v -> v == 1))
+show('array.every', xs.every(v -> v > 0))
+show('array.some', xs.some(v -> v == 3))
+show('array.map', xs.map(v -> v + 10))
+show('array.filter', xs.filter(v -> v > 1))
+show('array.reduce', xs.reduce(fn(a, b) { a + b }, 0))
+show('array.reduce_right', xs.reduce_right(fn(a, b) { a - b }, 10))
+show('array.fill', [1, 2, 3].fill(8, 1, 3))
+show('array.flat', [[1], [2, 3]].flat())
+show('array.flat_map', [1, 2].flat_map(v -> [v, v + 1]))
+
+// Object iteration order, transformations, and prototype lookups.
+obj = {a: 1, b: 2, c: 3}
+show('object.len', obj.len())
+show('object.to_string', obj.to_string())
+show('object.keys', obj.keys())
+show('object.values', obj.values())
+show('object.entries', obj.entries())
+show('object.reverse', obj.reverse())
+show('object.clone', obj.clone())
+show('object.concat', obj.concat({d: 4}))
+show('object.delete', {a: 1, b: 2}.delete('a'))
+show('object.has_key', obj.has_key('b'))
+show('object.get', obj.get('missing', 9))
+show('object.is_empty', {}.is_empty())
+show('object.from_entries', {}.from_entries([['x', 2], ['y', 3]]))
+show('object.filter', obj.filter(v -> v > 1))
+show('object.every', obj.every(v -> v > 0))
+show('object.some', obj.some(v -> v == 2))
+show('object.find', obj.find(v -> v > 1))
+show('object.find_key', obj.find_key(v -> v > 1))
+show('object.update', {a: 1}.update({a: 2, b: 3}))
+show('object.pick', obj.pick(['c', 'a']))
+show('object.omit', obj.omit('b'))
+show('object.clear', {a: 1}.clear())
+seen = []
+obj.each(fn(v, k) { seen.push([k, v]) })
+show('object.each', seen)
+show('object.map', obj.map(v -> v * 3))
+
+// Binary data and regular expressions.
+buf = bytes([66, 84])
+show('bytes.len', buf.len())
+show('bytes.is_empty', buf.is_empty())
+show('bytes.get', buf.get(1))
+show('bytes.slice', buf.slice(1, 2).to_array())
+show('bytes.to_array', buf.to_array())
+show('bytes.to_hex', buf.to_hex())
+show('bytes.to_base64', buf.to_base64())
+show('bytes.to_text', buf.to_text())
+show('bytes.append', buf.append([33]).to_text())
+show('bytes.clone', buf.clone().to_array())
+show('bytes.to_string', buf.to_string())
+pattern = regex('[0-9]+', 'g')
+show('regex.test', pattern.test('a23'))
+show('regex.match', pattern.match('a23b4'))
+show('regex.replace', pattern.replace('a23b4', 'x'))
+show('regex.to_string', pattern.to_string())
+
+
+show('syntax.regex_literal', /bt/i.test('BT'))
+show('syntax.dynamic', [eval('19 + 23'), call('sum2', 5, 3), env('answer'), has_env('answer'), has_envs('json')])
+show('syntax.dynamic_paths', [cur_file().ends_with('test.bt'), cur_root().len() > 0, cur_dir().len() > 0])
+show('syntax.conversions', [bool(1), float('1.5'), array([1, 2]), object({x: 3})])
+assert(is_empty([1].find(n -> n == 10)) && is_null((1114112).to_char()))
+assert(is_empty('a'.char_at(2)) && is_empty('a'.char_code_at(2)))
+show('syntax.template_include', include('template.bt').trim())
+
+// Check math without printing random samples or platform-specific rounding errors.
+sample = Math.random()
+show('math.random', [type(sample), sample >= 0 && sample < 1])
+show('math.abs', Math.abs(-7))
+show('math.pow', Math.pow(2, 4))
+show('math.sqrt', Math.sqrt(9))
+show('math.cbrt', Math.round(Math.cbrt(27)))
+show('math.hypot', Math.hypot(3, 4))
+show('math.exp', Math.exp(0))
+show('math.exp2', Math.exp2(3))
+show('math.expm1', Math.expm1(0))
+show('math.ln', Math.ln(1))
+show('math.log', Math.round(Math.log(8, 2)))
+show('math.log10', Math.round(Math.log10(100)))
+show('math.log2', Math.log2(8))
+show('math.log1p', Math.log1p(0))
+show('math.sin', Math.sin(0))
+show('math.cos', Math.cos(0))
+show('math.tan', Math.tan(0))
+show('math.asin', Math.asin(0))
+show('math.acos', Math.acos(1))
+show('math.atan', Math.atan(0))
+show('math.atan2', Math.atan2(0, 1))
+show('math.sinh', Math.sinh(0))
+show('math.cosh', Math.cosh(0))
+show('math.tanh', Math.tanh(0))
+show('math.asinh', Math.asinh(0))
+show('math.acosh', Math.acosh(1))
+show('math.atanh', Math.atanh(0))
+show('math.round', Math.round(2.7))
+show('math.ceil', Math.ceil(1.1))
+show('math.floor', Math.floor(-1.1))
+show('math.trunc', Math.trunc(-1.1))
+show('math.rad', Math.round(Math.rad(180) * 1000))
+show('math.deg', Math.round(Math.deg(Math.PI)))
+show('math.sign', Math.sign(-3))
+show('math.clamp', Math.clamp(14, 0, 9))
+show('math.min', Math.min(5, 2, 9))
+show('math.max', Math.max(5, 2, 9))

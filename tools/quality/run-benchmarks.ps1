@@ -24,7 +24,7 @@ if ($env:OS -eq "Windows_NT") {
 }
 
 if ([string]::IsNullOrWhiteSpace($BtPath)) {
-    $BtPath = Join-Path $RepoRoot ("target/debug/bt" + $ExeSuffix)
+    $BtPath = Join-Path $RepoRoot ("target/perf/bt" + $ExeSuffix)
 }
 
 if ([string]::IsNullOrWhiteSpace($Output)) {
@@ -227,6 +227,9 @@ function Get-CargoProfile {
     if ($normalized -match '\\release\\') {
         return "release"
     }
+    if ($normalized -match '\\perf\\') {
+        return "perf"
+    }
     if ($normalized -match '\\debug\\') {
         return "debug"
     }
@@ -372,9 +375,9 @@ if ($SelfTest) {
 if ($Build) {
     Push-Location $RepoRoot
     try {
-        cargo build --locked --bin bt
+        cargo build --locked --profile perf --bin bt
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --locked --bin bt failed"
+            throw "cargo build --locked --profile perf --bin bt failed"
         }
     } finally {
         Pop-Location
@@ -382,7 +385,7 @@ if ($Build) {
 }
 
 if (-not (Test-Path $BtPath)) {
-    throw "bt executable not found: $BtPath; run cargo build --locked --bin bt or pass -Build."
+    throw "bt executable not found: $BtPath; run cargo build --locked --profile perf --bin bt or pass -Build."
 }
 
 if ($Iterations -lt 1) {
