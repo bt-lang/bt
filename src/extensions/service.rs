@@ -641,7 +641,7 @@ impl ExtensionService {
         match self
             .stats
             .inflight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 if current >= max_inflight {
                     None
                 } else {
@@ -667,7 +667,7 @@ impl ExtensionService {
         match self
             .stats
             .queued
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 if current >= queue_limit {
                     None
                 } else {

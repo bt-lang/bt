@@ -314,7 +314,7 @@ impl ProcessHost {
             .checked_add(1)
             .ok_or("Process task id limit reached")?;
         ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < 32).then_some(active + 1)
             })
             .map_err(|_| "Global process active task limit reached (32)")?;

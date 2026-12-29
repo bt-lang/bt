@@ -257,10 +257,10 @@ struct FfiLibraryState {
 struct LibraryQuotaGuard;
 
 impl LibraryQuotaGuard {
-    /// atomically reserves a dynamic library quota.
+    /// Reserve one library slot without exceeding the process-wide limit.
     fn reserve() -> Result<Self, String> {
         OPEN_LIBRARIES
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 (current < MAX_OPEN_LIBRARIES).then_some(current + 1)
             })
             .map_err(|_| {
@@ -281,15 +281,15 @@ struct BufferQuotaGuard {
 }
 
 impl BufferQuotaGuard {
-    /// atomically reserves a Buffer and the corresponding actual byte quota. Any failure will roll back the completed reservation.
+    /// Reserve a buffer and its storage together, returning the slot if the byte limit is reached.
     fn reserve(bytes: usize) -> Result<Self, String> {
         BUFFERS
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 (current < MAX_BUFFERS).then_some(current + 1)
             })
             .map_err(|_| format!("FFI can keep at most {} Buffers alive at once", MAX_BUFFERS))?;
         if BUFFER_BYTES
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |current| {
                 current
                     .checked_add(bytes)
                     .filter(|next| *next <= MAX_BUFFER_BYTES)

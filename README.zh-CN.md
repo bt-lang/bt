@@ -64,7 +64,7 @@ cargo run --features desktop --bin bt-app -- run examples/desktop
 
 ### 为当前用户安装解释器
 
-使用 BT 1.2.0 或更高版本，在解压目录中执行安装命令。Linux/macOS 使用 `./bt install`，Windows PowerShell 使用 `.\bt.exe install`。使用 `bt update` 联网检查官网并把已有用户安装更新到最新正式版。在 `bt>` 交互提示符中输入 `install` 或 `update` 也可执行。已移除原 `--install` 别名。使用 `bt update <name> [--project <dir>]` 更新已安装的官方扩展，不会降级。`bt install <name>` 继续用于安装官方扩展。
+使用 BT 1.2.1 或更高版本，在解压目录中执行安装命令。Linux/macOS 使用 `./bt install`，Windows PowerShell 使用 `.\bt.exe install`。使用 `bt update` 联网检查官网并把已有用户安装更新到最新正式版。在 `bt>` 交互提示符中输入 `install` 或 `update` 也可执行。已移除原 `--install` 别名。使用 `bt update <name> [--project <dir>]` 更新已安装的官方扩展，不会降级。`bt install <name>` 继续用于安装官方扩展。
 
 安装会把当前解释器复制到 Windows 的 `%USERPROFILE%\.bt\bin\bt.exe`、Linux 的 `~/.local/bin/bt` 或 macOS 的 `~/.bt/bin/bt`，并配置用户 `PATH`；完成后请打开新终端。只有语义版本较新的解释器才会替换安装版，同版或旧版保留已安装二进制。直接运行下载的旧版二进制时，仍然使用该旧版。
 
