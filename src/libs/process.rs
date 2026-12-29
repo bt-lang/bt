@@ -139,12 +139,12 @@ impl BtProcess {
                 .clone()
                 .map(Value::Str)
                 .unwrap_or(Value::Empty)),
-            "get_envs" => Ok(Value::Object(Rc::new(RefCell::new(
+            "get_envs" => Ok(Value::object(
                 self.envs
                     .iter()
                     .map(|(key, value)| (key.clone(), Value::Str(value.clone())))
                     .collect(),
-            )))),
+            )),
             "get_program" => Ok(Value::Str(self.program.clone())),
             "status" => self.status(),
             "output" => self.output(),
@@ -361,7 +361,7 @@ impl BtProcess {
             "stderr".to_string(),
             Value::Str(String::from_utf8_lossy(&output.stderr).to_string()),
         );
-        Ok(Value::Object(Rc::new(RefCell::new(object))))
+        Ok(Value::object(object))
     }
 
     /// Spawns a child process.
@@ -1019,7 +1019,7 @@ impl ProcessPipeReader {
                 );
             }
         }
-        Value::Object(Rc::new(RefCell::new(object)))
+        Value::object(object)
     }
 }
 

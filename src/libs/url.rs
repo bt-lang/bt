@@ -4,8 +4,6 @@
 
 use crate::value::Value;
 use indexmap::IndexMap;
-use std::cell::RefCell;
-use std::rc::Rc;
 use url::Url;
 
 /// URL standard library object.
@@ -99,7 +97,7 @@ impl BtUrl {
             Value::Str(parsed.origin().ascii_serialization()),
         );
         values.insert("url".to_string(), Value::Str(parsed.to_string()));
-        Ok(Value::Object(Rc::new(RefCell::new(values))))
+        Ok(Value::object(values))
     }
 
     /// Read the current URL query parameters as an object.
@@ -110,7 +108,7 @@ impl BtUrl {
         for (key, value) in parsed.query_pairs() {
             values.insert(key.to_string(), Value::Str(value.to_string()));
         }
-        Ok(Value::Object(Rc::new(RefCell::new(values))))
+        Ok(Value::object(values))
     }
 }
 

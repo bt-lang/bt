@@ -346,7 +346,7 @@ impl TaskValueSnapshot {
                 for (key, value) in values {
                     object.insert(key.clone(), value.to_value());
                 }
-                Value::Object(Rc::new(RefCell::new(object)))
+                Value::object(object)
             }
         }
     }

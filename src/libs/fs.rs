@@ -310,7 +310,7 @@ impl BtFs {
             "previous_sha256".to_string(),
             previous_sha256.map(Value::Str).unwrap_or(Value::Empty),
         );
-        Ok(Value::Object(Rc::new(RefCell::new(result))))
+        Ok(Value::object(result))
     }
 
     /// Generates a temporary path to the same directory for atomic writes that does not overwrite existing files.

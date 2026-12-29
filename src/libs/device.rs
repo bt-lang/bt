@@ -251,7 +251,7 @@ fn opened_device_value(device: &OpenedDevice) -> Value {
     object.insert("port".to_string(), Value::Str(device.port.clone()));
     object.insert("baud_rate".to_string(), Value::Int(device.baud_rate as i64));
     object.insert("closed".to_string(), Value::Bool(device.handle.is_closed()));
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Convert serial port scanning information into BT objects.
@@ -279,7 +279,7 @@ fn serial_port_info_value(info: BtSerialPortInfo) -> Value {
         "product".to_string(),
         Value::Str(info.product.unwrap_or_default()),
     );
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Convert read bytes to BT return value.

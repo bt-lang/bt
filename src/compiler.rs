@@ -1943,9 +1943,7 @@ impl Compiler {
                 for (key, value) in entries {
                     values.insert(key.clone(), Self::literal_default_value(value)?);
                 }
-                Ok(Value::Object(std::rc::Rc::new(std::cell::RefCell::new(
-                    values,
-                ))))
+                Ok(Value::object(values))
             }
             _ => Err(CompileError {
                 file: expr.file.clone(),

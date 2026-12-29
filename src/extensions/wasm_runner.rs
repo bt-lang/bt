@@ -1452,7 +1452,7 @@ fn object_value(fields: Vec<(&str, Value)>) -> Value {
     for (key, value) in fields {
         values.insert(key.to_string(), value);
     }
-    Value::Object(Rc::new(RefCell::new(values)))
+    Value::object(values)
 }
 
 /// Safely converts a u64 configuration value to a BT int.

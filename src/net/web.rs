@@ -256,9 +256,7 @@ fn normalize_domain(domain: &str) -> String {
 mod tests {
     use super::*;
     use indexmap::IndexMap;
-    use std::cell::RefCell;
     use std::path::PathBuf;
-    use std::rc::Rc;
 
     /// The relative path of the Web site should be bound to the current directory when the listen is created to avoid the request entry being lost after the desktop package is run to restore the working directory.
     #[test]
@@ -271,23 +269,13 @@ mod tests {
 
         let mut upload = IndexMap::new();
         upload.insert("temp".to_string(), Value::Str("upload/".to_string()));
-        site.insert(
-            "upload".to_string(),
-            Value::Object(Rc::new(RefCell::new(upload))),
-        );
+        site.insert("upload".to_string(), Value::object(upload));
 
         let mut static_config = IndexMap::new();
         static_config.insert("path".to_string(), Value::Str("assets/".to_string()));
-        site.insert(
-            "static".to_string(),
-            Value::Object(Rc::new(RefCell::new(static_config))),
-        );
+        site.insert("static".to_string(), Value::object(static_config));
 
-        let parsed = parse_site(
-            &Value::Object(Rc::new(RefCell::new(site))),
-            &base_dir,
-            &project_root,
-        );
+        let parsed = parse_site(&Value::object(site), &base_dir, &project_root);
 
         assert_eq!(
             parsed.site.project_path,
@@ -311,7 +299,7 @@ mod tests {
         let project_root = base_dir.clone();
         let root = listen_path(&base_dir, &project_root, "www");
         let static_config = parse_static(
-            Some(&Value::Object(Rc::new(RefCell::new(IndexMap::new())))),
+            Some(&Value::object(IndexMap::new())),
             &base_dir,
             &project_root,
             &root,
@@ -336,12 +324,8 @@ mod tests {
         );
         value.insert("chunk_size".to_string(), Value::Int(262_144));
 
-        let static_config = parse_static(
-            Some(&Value::Object(Rc::new(RefCell::new(value)))),
-            &base_dir,
-            &project_root,
-            &root,
-        );
+        let static_config =
+            parse_static(Some(&Value::object(value)), &base_dir, &project_root, &root);
 
         assert_eq!(static_config.cache_control, "public, max-age=3600");
         assert_eq!(static_config.chunk_size, 262_144);

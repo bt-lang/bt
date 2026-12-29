@@ -11,6 +11,11 @@ use super::{
 use crate::bytecode::BinaryOperand;
 use std::cell::RefCell;
 
+/// Limit speculative work at a single loop entry, excluding the final jump.
+const MAX_LOOP_INSTRUCTIONS: usize = 64;
+/// Bound the temporary register table independently of the enclosing script.
+const MAX_PLAN_REGISTERS: usize = 128;
+
 /// A resolved operand. Arrays are read-only, and calls must reduce to pure arithmetic.
 #[derive(Clone, Copy)]
 enum Input<'a> {
@@ -91,6 +96,19 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
+    /// Keep all speculative data local to one loop or callback invocation.
+    fn new(vm: &'a Vm, chunk: &'a Chunk, locals: Option<&'a LocalScope>) -> Self {
+        Self {
+            vm,
+            chunk,
+            locals,
+            result: None,
+            slots: Vec::new(),
+            bindings: Vec::new(),
+            ops: Vec::new(),
+        }
+    }
+
     /// Allocate a slot once, outside the loop.
     fn slot(&mut self, value: i64) -> usize {
         let index = self.slots.len();
@@ -314,19 +332,7 @@ impl<'a> Plan<'a> {
                     let Value::Object(fields) = row? else {
                         return None;
                     };
-                    let fields = fields.try_borrow().ok()?;
-                    let value = match fields.get_index(*index) {
-                        Some((name, value)) if name == key => value,
-                        _ => {
-                            let (i, _, value) = fields.get_full(key)?;
-                            *index = i;
-                            value
-                        }
-                    };
-                    let Value::Int(n) = value else {
-                        return None;
-                    };
-                    s[d] = *n;
+                    s[d] = fields.integer_field(key, index)?;
                 }
                 Operation::Code(d, text, i, ref mut next, ref mut offset) => {
                     let index = usize::try_from(s[i].max(0)).ok()?;
@@ -408,8 +414,8 @@ impl<'a> Plan<'a> {
         Some(())
     }
 
-    /// Scan the original snapshot without cloning every row. The final value
-    /// remains visible after loop exit. Reject heterogeneous snapshots on a miss.
+    /// Scan an immutably borrowed array. Reject unsupported reads before
+    /// publishing any writes, including the final value visible after loop exit.
     fn scan(
         &mut self,
         items: &[Value],
@@ -450,6 +456,16 @@ impl<'a> Plan<'a> {
         Some(())
     }
 
+    /// Only publish results once the entire loop has succeeded.
+    fn writes(self) -> Vec<(SymbolId, Value)> {
+        self.bindings
+            .iter()
+            .filter(|b| b.written)
+            .filter_map(|b| Some((b.symbol, Value::Int(self.slots[b.input.number()?]))))
+            .chain(self.result)
+            .collect()
+    }
+
     /// Run a finite iterator or a simple comparison-controlled while loop.
     /// Never consume the real iterator: success jumps to its normal cleanup,
     /// failure leaves it at its original position for the ordinary VM.
@@ -468,12 +484,6 @@ impl<'a> Plan<'a> {
                     return None;
                 };
                 let state = state.try_borrow().ok()?;
-                if let super::IterState::Array { items, index: 0 } = &*state {
-                    if key_symbol.is_some() {
-                        return None;
-                    }
-                    return self.scan(items, (*value_symbol)?, body, end);
-                }
                 let ordinal = matches!(*state, super::IterState::Range(_));
                 let seq = super::IntegerProgression::from_iterator(&state)?;
                 let mut induction = |symbol| self.binding(symbol, true, true)?.number();
@@ -577,6 +587,19 @@ impl<'a> Plan<'a> {
                         Vec::new()
                     }
                 };
+                // Intern the ordered shape once per batch. Duplicate fields need
+                // IndexMap's usual last-write-wins behavior and first key order.
+                let layout: Option<super::Rc<[String]>> = if !fields.is_empty()
+                    && fields.len() <= crate::value::INLINE_FIELDS
+                    && fields
+                        .iter()
+                        .enumerate()
+                        .all(|(i, key)| !fields[..i].contains(key))
+                {
+                    Some(fields.iter().map(|key| (*key).to_owned()).collect())
+                } else {
+                    None
+                };
                 let step = (seq.last - seq.first) / (seq.count - 1);
                 let mut current = seq.first as i64;
                 for i in 0..seq.count as i64 {
@@ -595,12 +618,14 @@ impl<'a> Plan<'a> {
                     if let Some((_, values)) = &mut output {
                         let value = if fields.is_empty() {
                             Value::Int(self.slots[slots[0]])
+                        } else if let Some(keys) = &layout {
+                            Value::integer_record(keys, &slots, &self.slots)
                         } else {
                             let mut obj = super::IndexMap::with_capacity(fields.len());
                             for (key, slot) in fields.iter().zip(&slots) {
                                 obj.insert((*key).to_owned(), Value::Int(self.slots[*slot]));
                             }
-                            Value::Object(super::Rc::new(RefCell::new(obj)))
+                            Value::object(obj)
                         };
                         values.push(value);
                     }
@@ -650,6 +675,141 @@ impl<'a> Plan<'a> {
 }
 
 impl Vm {
+    /// Resolve a pure callback once per array. Only parameter reads, integer
+    /// captures and arithmetic are allowed, so no callback can observe the
+    /// partial output or change a captured value while the plan is executing.
+    pub(super) fn integer_transform(
+        &self,
+        function: &FunctionChunk,
+        captures: Option<&[Option<super::LocalCell>]>,
+        source: &[Value],
+        filter: bool,
+    ) -> Option<Vec<Value>> {
+        use Instruction::*;
+        let chunk = &function.chunk;
+        if source.len() < 8
+            || !matches!(source.first(), Some(Value::Int(_)))
+            || chunk.register_count as usize > MAX_PLAN_REGISTERS
+        {
+            return None;
+        }
+        let [param] = function.params.as_slice() else {
+            return None;
+        };
+        let [body @ .., Return { src }, Halt] = chunk.code.as_slice() else {
+            return None;
+        };
+        let mut plan = Plan::new(self, chunk, None);
+        let input = plan.slot(0);
+        for ins in body {
+            match ins {
+                LoadGlobal { symbol, .. } => {
+                    let slot = if *symbol == param.symbol {
+                        input
+                    } else if !chunk.is_local(*symbol) {
+                        let cell = captures?
+                            .get(*symbol as usize)?
+                            .as_ref()?
+                            .try_borrow()
+                            .ok()?;
+                        let Value::Int(value) = cell.as_ref()? else {
+                            return None;
+                        };
+                        plan.slot(*value)
+                    } else {
+                        return None;
+                    };
+                    plan.bindings.push(Binding {
+                        symbol: *symbol,
+                        input: Input::Number(slot),
+                        written: false,
+                    });
+                }
+                LoadConst { .. } | Binary { .. } => {}
+                _ => return None,
+            }
+        }
+
+        // Keep the final comparison separate so map returns real booleans.
+        let comparison = match body {
+            [prefix @ .., Binary { op, lhs, rhs }] if lhs == src => {
+                Plan::comparison(op).map(|test| (prefix, rhs, test))
+            }
+            _ => None,
+        };
+        let (left, predicate) = if let Some((prefix, rhs, test)) = comparison {
+            let (a, b) = match rhs {
+                BinaryOperand::Constant(id) => {
+                    (plan.lower(prefix, &[*src])?[0], plan.literal(*id)?)
+                }
+                BinaryOperand::Register(r) => {
+                    let slots = plan.lower(prefix, &[*src, *r])?;
+                    (slots[0], slots[1])
+                }
+            };
+            (a, Some((test, b)))
+        } else {
+            (plan.lower(body, &[*src])?[0], None)
+        };
+        let mut output = Vec::with_capacity(if filter { 0 } else { source.len() });
+        for item in source {
+            let Value::Int(value) = item else {
+                return None;
+            };
+            plan.slots[input] = *value;
+            plan.run(None)?;
+            let n = plan.slots[left];
+            let result = predicate.map(|(test, right)| test(n, plan.slots[right]));
+            if !filter {
+                output.push(result.map_or(Value::Int(n), Value::Bool));
+            } else if result.unwrap_or(n != 0) {
+                output.push(Value::Int(*value));
+            }
+        }
+        Some(output)
+    }
+
+    /// Try a read-only array loop before constructing the iterator snapshot.
+    /// Both guard kinds retain the original bytecode for dynamic input, mutation,
+    /// unsupported calls, overflow or a change of type partway through the array.
+    pub(super) fn array_loop_writes(
+        &self,
+        chunk: &Chunk,
+        locals: Option<&LocalScope>,
+        array: &RefCell<Vec<Value>>,
+        dst: Register,
+        ip: usize,
+    ) -> Option<(usize, Vec<(SymbolId, Value)>)> {
+        use Instruction::*;
+        let [guard, IterNext {
+            iterator,
+            key_symbol: None,
+            value_symbol: Some(row),
+            jump_to_end,
+        }] = chunk.code.get(ip + 1..ip + 3)?
+        else {
+            return None;
+        };
+        let end = *jump_to_end as usize;
+        if *iterator != dst || chunk.register_count as usize > MAX_PLAN_REGISTERS {
+            return None;
+        }
+        match guard {
+            TrySum { .. } => {}
+            TryIntegerLoop { end } if end == jump_to_end => {}
+            _ => return None,
+        }
+        let [body @ .., Jump { target }] = chunk.code.get(ip + 3..end)? else {
+            return None;
+        };
+        if *target as usize != ip + 2 || body.len() + 1 > MAX_LOOP_INSTRUCTIONS {
+            return None;
+        }
+        let mut plan = Plan::new(self, chunk, locals);
+        plan.scan(&array.try_borrow().ok()?, *row, body, *jump_to_end)?;
+        Some((end, plan.writes()))
+    }
+
     /// Produce validated writes only after all iterations have succeeded.
     /// Request frames retain the normal dispatcher's precise deadline checkpoints.
     pub(super) fn integer_loop_writes(
@@ -665,26 +825,14 @@ impl Vm {
             return None;
         };
         // Limit speculative work and temporary storage independently of script size.
-        if *target as usize != ip + 1 || code.len() > 64 || chunk.register_count > 128 {
+        if *target as usize != ip + 1
+            || code.len() > MAX_LOOP_INSTRUCTIONS
+            || chunk.register_count as usize > MAX_PLAN_REGISTERS
+        {
             return None;
         }
-        let mut plan = Plan {
-            vm: self,
-            chunk,
-            locals,
-            result: None,
-            slots: Vec::new(),
-            bindings: Vec::new(),
-            ops: Vec::new(),
-        };
+        let mut plan = Plan::new(self, chunk, locals);
         plan.execute(code, registers, end)?;
-        let writes: Vec<_> = plan
-            .bindings
-            .iter()
-            .filter(|b| b.written)
-            .filter_map(|b| Some((b.symbol, Value::Int(plan.slots[b.input.number()?]))))
-            .chain(plan.result)
-            .collect();
-        Some(writes)
+        Some(plan.writes())
     }
 }

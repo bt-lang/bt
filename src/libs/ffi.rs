@@ -2291,7 +2291,7 @@ mod tests {
             Value::Empty,
             Value::Bytes(BtBytes::unchecked(vec![1])),
             Value::Array(Rc::new(RefCell::new(Vec::new()))),
-            Value::Object(Rc::new(RefCell::new(IndexMap::new()))),
+            Value::object(IndexMap::new()),
             Value::Function(0),
             Value::Ffi(BtFfiValue::static_value()),
         ] {

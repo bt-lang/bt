@@ -96,7 +96,7 @@ pub fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
             .first()
             .cloned()
             .map(to_object)
-            .unwrap_or_else(|| Value::Object(Rc::new(RefCell::new(IndexMap::new())))),
+            .unwrap_or_else(|| Value::object(IndexMap::new())),
         "json" => Value::Str(args.first().unwrap_or(&Value::Null).to_json_string()),
         "regex" => {
             let pattern = args.first().map(Value::to_string).unwrap_or_default();
@@ -229,12 +229,12 @@ fn to_object(value: Value) -> Value {
             for (index, value) in values.borrow().iter().enumerate() {
                 object.insert(index.to_string(), value.clone());
             }
-            Value::Object(Rc::new(RefCell::new(object)))
+            Value::object(object)
         }
         other => {
             let mut object = IndexMap::new();
             object.insert("value".to_string(), other);
-            Value::Object(Rc::new(RefCell::new(object)))
+            Value::object(object)
         }
     }
 }
@@ -253,11 +253,11 @@ fn from_json_value(value: serde_json::Value) -> Value {
         serde_json::Value::Array(values) => Value::Array(Rc::new(RefCell::new(
             values.into_iter().map(from_json_value).collect(),
         ))),
-        serde_json::Value::Object(values) => Value::Object(Rc::new(RefCell::new(
+        serde_json::Value::Object(values) => Value::object(
             values
                 .into_iter()
                 .map(|(key, value)| (key, from_json_value(value)))
                 .collect(),
-        ))),
+        ),
     }
 }

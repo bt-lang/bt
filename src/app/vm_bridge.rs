@@ -435,7 +435,7 @@ fn json_to_bt_value(value: JsonValue) -> Value {
             for (key, value) in values {
                 output.insert(key, json_to_bt_value(value));
             }
-            Value::Object(Rc::new(RefCell::new(output)))
+            Value::object(output)
         }
     }
 }

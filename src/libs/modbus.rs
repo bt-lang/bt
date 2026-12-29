@@ -499,7 +499,7 @@ fn crc16_raw(data: &[u8]) -> u16 {
 
 /// Constructs a normal object value.
 fn object_value(object: IndexMap<String, Value>) -> Value {
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 #[cfg(test)]

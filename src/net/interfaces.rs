@@ -3,9 +3,7 @@
 use crate::net::traits::value_array;
 use crate::value::Value;
 use indexmap::IndexMap;
-use std::cell::RefCell;
 use std::net::{IpAddr, UdpSocket};
-use std::rc::Rc;
 
 /// Returns local network-interface information.
 pub fn interfaces() -> Result<Value, String> {
@@ -16,14 +14,14 @@ pub fn interfaces() -> Result<Value, String> {
         item.insert("ip".to_string(), Value::Str(ip.to_string()));
         item.insert("family".to_string(), Value::Str(ip_family(ip).to_string()));
         item.insert("internal".to_string(), Value::Bool(false));
-        values.push(Value::Object(Rc::new(RefCell::new(item))));
+        values.push(Value::object(item));
     }
     let mut loopback = IndexMap::new();
     loopback.insert("name".to_string(), Value::Str("loopback".to_string()));
     loopback.insert("ip".to_string(), Value::Str("127.0.0.1".to_string()));
     loopback.insert("family".to_string(), Value::Str("IPv4".to_string()));
     loopback.insert("internal".to_string(), Value::Bool(true));
-    values.push(Value::Object(Rc::new(RefCell::new(loopback))));
+    values.push(Value::object(loopback));
     Ok(value_array(values))
 }
 

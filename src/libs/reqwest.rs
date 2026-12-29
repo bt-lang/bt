@@ -9,7 +9,6 @@ use indexmap::IndexMap;
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Proxy};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -513,11 +512,8 @@ impl BtReqwest {
         let mut object = IndexMap::new();
         object.insert("status".to_string(), Value::Int(status));
         object.insert("body".to_string(), Value::Str(text));
-        object.insert(
-            "headers".to_string(),
-            Value::Object(Rc::new(RefCell::new(headers))),
-        );
-        Ok(Value::Object(Rc::new(RefCell::new(object))))
+        object.insert("headers".to_string(), Value::object(headers));
+        Ok(Value::object(object))
     }
 
     /// Returns the HTTP client available for this request.
@@ -869,12 +865,12 @@ mod tests {
 
     /// Creates an object value for request-builder tests.
     fn object(values: Vec<(&str, Value)>) -> Value {
-        Value::Object(Rc::new(RefCell::new(
+        Value::object(
             values
                 .into_iter()
                 .map(|(key, value)| (key.to_string(), value))
                 .collect(),
-        )))
+        )
     }
 
     #[test]

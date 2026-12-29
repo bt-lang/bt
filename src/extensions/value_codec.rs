@@ -268,7 +268,7 @@ impl Encoder {
     /// Encodes an ordinary object value.
     fn encode_object(
         &mut self,
-        values: &Rc<RefCell<IndexMap<String, Value>>>,
+        values: &Rc<crate::value::BtObject>,
         depth: usize,
     ) -> Result<(), String> {
         let pointer = Rc::as_ptr(values) as usize;
@@ -513,7 +513,7 @@ impl<'a> Decoder<'a> {
             let value = self.decode_value(depth + 1)?;
             values.insert(key, value);
         }
-        Ok(Value::Object(Rc::new(RefCell::new(values))))
+        Ok(Value::object(values))
     }
 
     /// Decodes an extension object handle.
@@ -692,7 +692,7 @@ mod tests {
             "array".to_string(),
             Value::Array(Rc::new(RefCell::new(vec![Value::Int(1), Value::Null]))),
         );
-        Value::Object(Rc::new(RefCell::new(object)))
+        Value::object(object)
     }
 
     /// Encoding and decoding preserve ordinary value structure and distinguish empty from null.

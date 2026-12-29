@@ -36,7 +36,7 @@ use crate::task::BtTask;
 use crate::timer::BtTimer;
 use indexmap::IndexMap;
 use regex::Regex;
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashSet;
 use std::mem;
 use std::rc::Rc;
@@ -136,6 +136,130 @@ pub struct InstanceObject {
     pub members: IndexMap<String, ClassMember>,
 }
 
+/// Keep a small integer record within the space already needed by an ordered map.
+pub(crate) const INLINE_FIELDS: usize = 6;
+
+/// All aliases refer to the same storage even after a compact record is expanded.
+#[derive(Debug)]
+pub struct BtObject {
+    /// Ordered fields or inline values with one shared layout per batch.
+    fields: RefCell<ObjectFields>,
+}
+
+/// Only distinct keys and integer fields qualify for inline storage. Wider and
+/// heterogeneous objects keep their ordinary insertion-ordered representation.
+#[derive(Debug)]
+enum ObjectFields {
+    /// General representation used by the standard library and mutation APIs.
+    Map(IndexMap<String, Value>),
+    /// Keys are shared between rows, while values and identity are per object.
+    Integers {
+        /// The actual number and order of fields, without unused inline slots.
+        keys: Rc<[String]>,
+        /// Unboxed integer fields in the order specified by keys.
+        values: [i64; INLINE_FIELDS],
+    },
+}
+
+impl ObjectFields {
+    /// Expand once on the first general map operation, retaining insertion order.
+    fn expand(&mut self) -> &mut IndexMap<String, Value> {
+        if let Self::Integers { keys, values } = self {
+            let mut fields = IndexMap::with_capacity(keys.len());
+            for (key, value) in keys.iter().zip(values.iter()) {
+                fields.insert(key.clone(), Value::Int(*value));
+            }
+            *self = Self::Map(fields);
+        }
+        let Self::Map(map) = self else { unreachable!() };
+        map
+    }
+}
+
+impl BtObject {
+    /// Wrap a fully populated object without copying any fields.
+    pub(crate) fn new(fields: IndexMap<String, Value>) -> Self {
+        Self {
+            fields: RefCell::new(ObjectFields::Map(fields)),
+        }
+    }
+
+    /// Borrow an ordered view for consumers that need the entire map.
+    pub(crate) fn borrow(&self) -> Ref<'_, IndexMap<String, Value>> {
+        let mut fields = self.fields.borrow();
+        if matches!(*fields, ObjectFields::Integers { .. }) {
+            drop(fields);
+            self.fields.borrow_mut().expand();
+            fields = self.fields.borrow();
+        }
+        Ref::map(fields, |fields| match fields {
+            ObjectFields::Map(map) => map,
+            _ => unreachable!(),
+        })
+    }
+
+    /// All writes use the ordinary map so type changes, deletion and aliases
+    /// observe a single transition to the dynamic representation.
+    pub(crate) fn borrow_mut(&self) -> RefMut<'_, IndexMap<String, Value>> {
+        RefMut::map(self.fields.borrow_mut(), ObjectFields::expand)
+    }
+
+    /// Count fields without expanding a record.
+    pub(crate) fn len(&self) -> usize {
+        match &*self.fields.borrow() {
+            ObjectFields::Map(map) => map.len(),
+            ObjectFields::Integers { keys, .. } => keys.len(),
+        }
+    }
+
+    /// Check for a key without cloning its value or allocating a map.
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        match &*self.fields.borrow() {
+            ObjectFields::Map(map) => map.contains_key(key),
+            ObjectFields::Integers { keys, .. } => keys.iter().any(|name| name == key),
+        }
+    }
+
+    /// Resolve a property read without constructing the full map.
+    pub(crate) fn get_cloned(&self, key: &str) -> Option<Value> {
+        match &*self.fields.borrow() {
+            ObjectFields::Map(map) => map.get(key).cloned(),
+            ObjectFields::Integers { keys, values } => {
+                let i = keys.iter().position(|name| name == key)?;
+                Some(Value::Int(values[i]))
+            }
+        }
+    }
+
+    /// Read a numeric slot for a scan. A different field order or a prior mutation
+    /// invalidates the position hint, never the semantics of the property read.
+    pub(crate) fn integer_field(&self, key: &str, index: &mut usize) -> Option<i64> {
+        match &*self.fields.try_borrow().ok()? {
+            ObjectFields::Integers { keys, values } => {
+                if !keys.get(*index).is_some_and(|name| name == key) {
+                    *index = keys.iter().position(|name| name == key)?;
+                }
+                Some(values[*index])
+            }
+            ObjectFields::Map(map) => {
+                let value = match map.get_index(*index) {
+                    Some((name, value)) if name == key => value,
+                    _ => {
+                        let (i, _, value) = map.get_full(key)?;
+                        *index = i;
+                        value
+                    }
+                };
+                if let Value::Int(n) = value {
+                    Some(*n)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Unified runtime value type for the BT bytecode VM.
 ///
 /// Mutable reference values use shared ownership so assignment follows familiar
@@ -161,7 +285,7 @@ pub enum Value {
     /// Array value, using reference semantics, variable assignment only copies the pointer.
     Array(Rc<RefCell<Vec<Value>>>),
     /// Object value, using reference semantics, variable assignment only copies the pointer.
-    Object(Rc<RefCell<IndexMap<String, Value>>>),
+    Object(Rc<BtObject>),
     /// Class instance value, holding fields, methods and visibility.
     Instance(Rc<RefCell<InstanceObject>>),
     /// User function identified by its function-table index.
@@ -429,6 +553,27 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    /// Create an ordinary object with shared identity and ordered fields.
+    pub fn object(fields: IndexMap<String, Value>) -> Self {
+        Self::Object(Rc::new(BtObject::new(fields)))
+    }
+
+    /// Construct a fresh row with the validated, shared keys of a numeric loop.
+    pub(crate) fn integer_record(keys: &Rc<[String]>, slots: &[usize], data: &[i64]) -> Self {
+        debug_assert_eq!(keys.len(), slots.len());
+        debug_assert!(slots.len() <= INLINE_FIELDS);
+        let mut values = [0; INLINE_FIELDS];
+        for (dst, index) in values.iter_mut().zip(slots) {
+            *dst = data[*index];
+        }
+        Self::Object(Rc::new(BtObject {
+            fields: RefCell::new(ObjectFields::Integers {
+                keys: keys.clone(),
+                values,
+            }),
+        }))
+    }
+
     /// Creates an independent copy of the runtime mutable default value.
     ///
     /// Bytecode caches retain parameter defaults. A plain `clone()` of an array or
@@ -449,7 +594,7 @@ impl Value {
                 for (key, value) in values.borrow().iter() {
                     cloned.insert(key.clone(), value.clone_mutable_literal());
                 }
-                Value::Object(Rc::new(RefCell::new(cloned)))
+                Value::object(cloned)
             }
             Value::Instance(instance) => {
                 let instance = instance.borrow();
@@ -946,7 +1091,7 @@ impl Value {
             Value::Str(value) => !value.is_empty(),
             Value::Bytes(value) => !value.is_empty(),
             Value::Array(values) => !values.borrow().is_empty(),
-            Value::Object(values) => !values.borrow().is_empty(),
+            Value::Object(values) => values.len() != 0,
             Value::Instance(values) => !values.borrow().members.is_empty(),
             Value::Function(_)
             | Value::BoundFunction(_, _)
@@ -1356,12 +1501,40 @@ mod tests {
         assert!(bytes <= 64, "Value takes {bytes} bytes per slot");
     }
 
+    /// Shared names stay alive exactly as long as the unexpanded rows need them.
+    #[test]
+    fn integer_records_share_keys_until_expanded_or_dropped() {
+        let layout: Rc<[String]> = Rc::from(["id".into(), "type".into()]);
+        let weak = Rc::downgrade(&layout);
+        let Value::Object(a) = Value::integer_record(&layout, &[1, 0], &[2, 42]) else {
+            unreachable!()
+        };
+        let Value::Object(b) = Value::integer_record(&layout, &[1, 0], &[4, 43]) else {
+            unreachable!()
+        };
+        drop(layout);
+        let mut index = 0;
+        assert_eq!(a.integer_field("type", &mut index), Some(2));
+        assert_eq!(index, 1);
+        assert_eq!(b.integer_field("id", &mut index), Some(43));
+        assert_eq!(index, 0);
+        assert_eq!(a.get_cloned("id"), Some(Value::Int(42)));
+        assert_eq!(a.len(), 2);
+        assert_eq!(weak.strong_count(), 2);
+        a.borrow_mut().insert("id".into(), Value::Null);
+        assert_eq!(a.integer_field("id", &mut index), None);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(b.borrow()["id"], Value::Int(43));
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(a.borrow()["id"], Value::Null);
+    }
+
     /// The variable default value should have an independent object after cloning to avoid the default value in the bytecode cache being polluted by the caller.
     #[test]
     fn clone_mutable_literal_separates_object_references() {
         let mut source = IndexMap::new();
         source.insert("name".to_string(), Value::Str("bt".to_string()));
-        let source = Value::Object(Rc::new(RefCell::new(source)));
+        let source = Value::object(source);
 
         let cloned = source.clone_mutable_literal();
         let (Value::Object(source_values), Value::Object(cloned_values)) = (&source, &cloned)

@@ -1233,7 +1233,7 @@ fn socket_bind_addr(host: &str, port: u16) -> String {
 
 /// Builds an object value.
 fn object_value(values: IndexMap<String, Value>) -> Value {
-    Value::Object(Rc::new(RefCell::new(values)))
+    Value::object(values)
 }
 
 /// Converts a JSON value into a BT value.

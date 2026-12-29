@@ -876,7 +876,7 @@ impl BtMysql {
         );
         object.insert("batch_size".to_string(), Value::Int(batch_size as i64));
         object.insert("workers".to_string(), Value::Int(workers as i64));
-        Value::Object(Rc::new(RefCell::new(object)))
+        Value::object(object)
     }
 
     /// appends multiple sets of binding parameters passed in by `binds()`.
@@ -1372,7 +1372,7 @@ impl BtMysql {
             let value = Self::column_to_value(row, index, column.type_info().name())?;
             object.insert(column.name().to_string(), value);
         }
-        Ok(Value::Object(Rc::new(RefCell::new(object))))
+        Ok(Value::object(object))
     }
 
     /// Converts a single field to a BT value by MySQL column type.
@@ -1458,12 +1458,12 @@ impl BtMysql {
             serde_json::Value::Array(values) => Value::Array(Rc::new(RefCell::new(
                 values.into_iter().map(Self::json_value_to_bt).collect(),
             ))),
-            serde_json::Value::Object(values) => Value::Object(Rc::new(RefCell::new(
+            serde_json::Value::Object(values) => Value::object(
                 values
                     .into_iter()
                     .map(|(key, value)| (key, Self::json_value_to_bt(value)))
                     .collect(),
-            ))),
+            ),
         }
     }
 

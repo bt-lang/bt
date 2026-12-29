@@ -287,7 +287,7 @@ fn info_value() -> Value {
     object.insert("threads".to_string(), Value::Int(info.threads));
     object.insert("cwd".to_string(), Value::Str(info.cwd.clone()));
     object.insert("exe_path".to_string(), Value::Str(info.exe_path.clone()));
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Reads valid environment variables.
@@ -343,7 +343,7 @@ fn envs_value() -> Value {
             }
         }
     }
-    Value::Object(Rc::new(RefCell::new(values)))
+    Value::object(values)
 }
 
 /// Reads the text of a valid environment variable.
@@ -485,7 +485,7 @@ fn system_value() -> Value {
         Value::Str(env::consts::FAMILY.to_string()),
     );
     object.insert("threads".to_string(), Value::Int(threads()));
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Returns runtime fields.
@@ -497,7 +497,7 @@ fn runtime_value() -> Value {
     object.insert("uptime".to_string(), Value::Int(uptime as i64));
     object.insert("threads".to_string(), Value::Int(threads()));
     object.insert("start_time".to_string(), Value::Int(start_time as i64));
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Returns the runtime resource-statistics object.
@@ -949,7 +949,7 @@ fn features_value() -> Value {
     for (name, enabled) in FEATURES {
         object.insert((*name).to_string(), Value::Bool(*enabled));
     }
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Determines whether the static capability is enabled.
@@ -999,7 +999,7 @@ fn runtime_id() -> String {
 
 /// Convert object fields to BT object values.
 fn object_value(object: IndexMap<String, Value>) -> Value {
-    Value::Object(Rc::new(RefCell::new(object)))
+    Value::object(object)
 }
 
 /// Convert usize to a BT integer value.

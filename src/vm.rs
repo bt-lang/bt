@@ -2303,12 +2303,7 @@ impl Vm {
                                 Self::take_register(&mut registers, &mut origins, *register, ip)?,
                             );
                         }
-                        Self::write_register(
-                            &mut registers,
-                            *dst,
-                            Value::Object(Rc::new(RefCell::new(values))),
-                            ip,
-                        )?;
+                        Self::write_register(&mut registers, *dst, Value::object(values), ip)?;
                         Self::write_origin(&mut origins, *dst, self.span_origin(ip), ip)?;
                     }
                     Instruction::GetConstProperty { object, key } => {
@@ -2421,6 +2416,26 @@ impl Vm {
                     Instruction::IterInit { dst, iterable } => {
                         let iterable =
                             Self::take_register(&mut registers, &mut origins, *iterable, ip)?;
+                        // Only a proven read-only scan can skip the entry snapshot.
+                        // Bounded frames must keep their ordinary budget checks.
+                        if let (false, Value::Array(array)) = (BOUNDED, &iterable) {
+                            if let Some((end, writes)) =
+                                self.array_loop_writes(chunk, locals.as_deref(), array, *dst, ip)
+                            {
+                                for (symbol, value) in writes {
+                                    self.store_assignment_symbol(
+                                        chunk,
+                                        &mut chunk_owner,
+                                        locals.as_deref_mut(),
+                                        symbol,
+                                        value,
+                                        ip,
+                                    )?;
+                                }
+                                ip = end;
+                                continue 'dispatch;
+                            }
+                        }
                         let state = Self::make_iterator(iterable)
                             .map_err(|message| self.error(ip, message))?;
                         Self::write_register(
@@ -3216,8 +3231,7 @@ impl Vm {
                 Value::Empty
             }),
             Value::Object(values) => Ok(values
-                .borrow()
-                .get(key_text)
+                .get_cloned(key_text)
                 .map(|value| {
                     if matches!(
                         value,
@@ -3229,7 +3243,7 @@ impl Vm {
                             allow_private,
                         }
                     } else {
-                        value.clone()
+                        value
                     }
                 })
                 .unwrap_or_else(|| {
@@ -5819,7 +5833,7 @@ impl Vm {
             }
         }
         values.insert("addr".to_string(), Value::Str(addr.to_string()));
-        Value::Object(Rc::new(RefCell::new(values)))
+        Value::object(values)
     }
 
     /// Calls the network error callback; when there is no callback, it writes directly to the standard error.
@@ -6288,6 +6302,9 @@ impl Vm {
             (function, captures) = self.scalar_target(chunk, &target, 1)?;
         }
         let source = receiver.try_borrow().ok()?;
+        if let Some(output) = self.integer_transform(function, captures, &source, filter) {
+            return Some(Value::Array(Rc::new(RefCell::new(output))));
+        }
         let mut output = Vec::with_capacity(if filter { 0 } else { source.len() });
         for item in source.iter() {
             let result = Self::scalar_leaf(function, std::slice::from_ref(item), captures)?;
@@ -6909,13 +6926,13 @@ impl Vm {
     fn call_object_method(
         &mut self,
         chunk: &Chunk,
-        receiver: &Rc<RefCell<IndexMap<String, Value>>>,
+        receiver: &Rc<crate::value::BtObject>,
         name: &str,
         args: Vec<Value>,
         ip: usize,
     ) -> Result<Value, VmError> {
         match name {
-            "len" => Ok(Value::Int(receiver.borrow().len() as i64)),
+            "len" => Ok(Value::Int(receiver.len() as i64)),
             "to_string" => {
                 if Self::is_json_pretty_arg(args.first()) {
                     Ok(Value::Str(Self::pretty_json(&Value::Object(
@@ -6952,7 +6969,7 @@ impl Vm {
                 for (key, value) in values.iter().rev() {
                     output.insert(key.clone(), value.clone());
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "clone" => Ok(Value::Object(receiver.clone()).clone_mutable_literal()),
             "concat" => {
@@ -6964,7 +6981,7 @@ impl Vm {
                         }
                     }
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "delete" => {
                 let key = args.first().map(Value::to_string).unwrap_or_default();
@@ -6974,17 +6991,15 @@ impl Vm {
             }
             "has_key" => {
                 let key = args.first().map(Value::to_string).unwrap_or_default();
-                Ok(Value::Bool(receiver.borrow().contains_key(&key)))
+                Ok(Value::Bool(receiver.contains_key(&key)))
             }
             "get" => {
                 let key = args.first().map(Value::to_string).unwrap_or_default();
                 Ok(receiver
-                    .borrow()
-                    .get(&key)
-                    .cloned()
+                    .get_cloned(&key)
                     .unwrap_or_else(|| args.get(1).cloned().unwrap_or(Value::Empty)))
             }
-            "is_empty" => Ok(Value::Bool(receiver.borrow().is_empty())),
+            "is_empty" => Ok(Value::Bool(receiver.len() == 0)),
             "from_entries" => {
                 let entries = args.first().cloned().unwrap_or_else(|| {
                     let values = receiver.borrow();
@@ -7038,7 +7053,7 @@ impl Vm {
                         output.insert(key, value.clone());
                     }
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "omit" => {
                 let keys = Self::object_key_set(&args);
@@ -7049,7 +7064,7 @@ impl Vm {
                         output.insert(key.clone(), value.clone());
                     }
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "each" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
@@ -7086,7 +7101,7 @@ impl Vm {
                     )?;
                     output.insert(key, mapped);
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "filter" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
@@ -7107,7 +7122,7 @@ impl Vm {
                         output.insert(key, value);
                     }
                 }
-                Ok(Value::Object(Rc::new(RefCell::new(output))))
+                Ok(Value::object(output))
             }
             "every" | "some" => {
                 let callback = args.first().cloned().unwrap_or(Value::Empty);
@@ -7172,9 +7187,7 @@ impl Vm {
     ///
     /// Callbacks may mutate the original object. Cloning the current entries avoids a `RefCell` borrow
     /// conflict and gives the traversal a stable view of the object as it existed at the start.
-    fn snapshot_object_entries(
-        receiver: &Rc<RefCell<IndexMap<String, Value>>>,
-    ) -> Vec<(String, Value)> {
+    fn snapshot_object_entries(receiver: &Rc<crate::value::BtObject>) -> Vec<(String, Value)> {
         let values = receiver.borrow();
         let mut output = Vec::with_capacity(values.len());
         for (key, value) in values.iter() {
@@ -7223,7 +7236,7 @@ impl Vm {
     /// A later entry with the same key overwrites the earlier value.
     fn object_from_entries(entries: Value) -> Value {
         let Value::Array(items) = entries else {
-            return Value::Object(Rc::new(RefCell::new(IndexMap::new())));
+            return Value::object(IndexMap::new());
         };
         let items = items.borrow();
         let mut output = IndexMap::with_capacity(items.len());
@@ -7237,7 +7250,7 @@ impl Vm {
             }
             output.insert(entry[0].to_string(), entry[1].clone());
         }
-        Value::Object(Rc::new(RefCell::new(output)))
+        Value::object(output)
     }
 
     /// Calls the regular object method.
@@ -7351,7 +7364,7 @@ impl Vm {
                 values.insert(name.clone(), value);
             }
         }
-        Value::Object(Rc::new(RefCell::new(values)))
+        Value::object(values)
     }
 
     /// Builds the system global environment object.
@@ -7367,7 +7380,7 @@ impl Vm {
                 .unwrap_or(Value::Null);
             values.insert((*name).to_string(), value);
         }
-        Value::Object(Rc::new(RefCell::new(values)))
+        Value::object(values)
     }
 
     /// Returns the list of system environment names visible to the script.
@@ -9319,10 +9332,10 @@ mod tests {
     fn frame_pool_releases_values_and_bounds_retained_capacity() {
         let mut pool = FramePool::default();
         let mut frame = pool.acquire(4);
-        let object = Rc::new(RefCell::new(IndexMap::new()));
+        let object = Rc::new(crate::value::BtObject::new(IndexMap::new()));
         let weak = Rc::downgrade(&object);
         frame.registers[0] = Value::Object(object);
-        let local_object = Rc::new(RefCell::new(IndexMap::new()));
+        let local_object = Rc::new(crate::value::BtObject::new(IndexMap::new()));
         let weak_local = Rc::downgrade(&local_object);
         frame
             .locals
@@ -9465,6 +9478,8 @@ mod tests {
             "calls = 0; fn step(a,b) { calls++; a+b }; s=0; for i in 20 { s=step(s,i) }; print json([calls,s])",
             "s = 'A'; for k,v in 16..2 step 2 { s += '京!' }; print json([k,v,s])",
             "r = []; for k,v in 16..2 step 2 { r.push({a:v, b:k+1}) }; print json([k,v,r])",
+            "r = []; for i in 20 { r.push({a:i,b:i%2,a:i+4}) }; print json(r)",
+            "r = []; for i in 20 { r.push({a:i,b:i,c:i,d:i,e:i,f:i,g:i}) }; print json(r)",
             "r = [7]; alias = r; for i in 12 { r.push(alias[i] + 1) }; print json(alias)",
             "r = []; data = [1,2,3,4,5,6,7,8,'last']; for i in 9 { r.push(data[i]) }; print json(r)",
             "r = []; for i in 20 { r.push({n:i, group:i%3}) }; r[5]={group:2,n:55}; s=0; for row in r { if row.group == 2 {s+=row.n} }; print json([s,row])",
@@ -9472,6 +9487,9 @@ mod tests {
             "text = 'A京😀Z'; s=0; for i in 12 { s += text.char_code_at(i%4) }; print s",
             "s=0; for i in 51 { if i%3 == 1 {s+=i*i} }; print json([i,s])",
             "s=0; i=0; while i < 90 { i++; if i%5 > 2 {s+=i} }; print json([i,s])",
+            "a=[0,1,2,3,4,5,6,7,8]; s=4; for v in a { s+=v }; print json([v,s])",
+            "a=[1,2,3,4,5,6,7,8,1.5]; s=7; for v in a { s+=v }; print json([v,s])",
+            "a=[0,1,2,3,4,5,6,7,8]; b=a; s=4; for v in a { b.clear(); s+=v }; print json([v,s,a])",
             "s=0; for x in [8,2,1,5,7,6,3,4,9] { if x>=4 {s+=x*2} }; print json([x,s])",
             "s=0; for i in 20 { if i == 3 {continue}; if i == 9 {break}; s+=i }; print json([s,i])",
         ] {
@@ -9479,7 +9497,7 @@ mod tests {
             let optimized = Vm::new().run(&chunk).unwrap();
             let mut guards = 0;
             for (index, op) in chunk.code.iter_mut().enumerate() {
-                if matches!(op, Instruction::TryIntegerLoop { .. }) {
+                if matches!(op, Instruction::TryIntegerLoop { .. } | Instruction::TrySum { .. }) {
                     *op = Instruction::Jump {target: (index + 1) as u32};
                     guards += 1;
                 }
@@ -9487,6 +9505,75 @@ mod tests {
             assert_ne!(guards, 0, "{source}");
             assert_eq!(optimized, Vm::new().run(&chunk).unwrap(), "{source}");
         }
+    }
+
+    /// Compact objects keep their identity, key order and dynamic semantics after mutation.
+    #[test]
+    fn integer_records_preserve_object_behavior() {
+        assert_eq!(
+            run_test_source(
+                r#"
+rows = []
+for i in 24 { rows.push({n:i, group:i%3}) }
+row = rows[1]
+assert(row === rows[1] && row !== rows[4])
+assert(row.len() == 2 && row['n'] === 1 && row.missing === empty)
+assert(row.has_key('group') && row.get('missing', 5) === 5)
+row.n = 'changed'
+row.extra = null
+assert(rows[1].n === 'changed' && rows[1].extra === null && rows[4].extra === empty)
+assert(row.keys().join(',') == 'n,group,extra')
+assert(row.delete('group') && rows[1].group === empty)
+assert(row.keys().join(',') == 'n,extra')
+copy = rows[2].clone()
+copy.n = 99
+assert(rows[2].n === 2 && copy.n === 99)
+assert(json(rows[3]) == '{"n":3,"group":0}')
+rows[1] = {group:1, n:10}
+total = 0
+for item in rows { if item.group == 1 { total += item.n } }
+assert(item === rows[23])
+json([total])
+"#
+            ),
+            Value::Str("[101]".into())
+        );
+    }
+
+    /// Integer callbacks preserve capture updates across calls, return types and fallback behavior.
+    #[test]
+    fn integer_transforms_preserve_captures_and_results() {
+        assert_eq!(
+            run_test_source(
+                r#"
+items = [0,1,2,3,4,5,6,7,8]
+fn offset(base) {
+    add = fn(x) { base + x }
+    first = items.map(add)
+    base += 2
+    second = items.map(add)
+    assert(first[8] === 11 && second[8] === 13)
+    items.filter(x -> x < base)
+}
+assert(offset(3).join(',') == '0,1,2,3,4')
+flags = items.map(x -> x % 3 == 0)
+assert(flags[0] === true && flags[1] === false && flags[6] === true)
+assert(items.filter(x -> x % 2).join(',') == '1,3,5,7')
+assert(items.map(x -> 10 - x).join(',') == '10,9,8,7,6,5,4,3,2')
+assert(items.map(x -> x * x)[8] === 64)
+items.push(1.5)
+assert(items.map(x -> x + 1)[9] === 2.5)
+seen = 0
+fn count(x) { seen++; items.push(42); x }
+assert(items.map(count).len() === 10 && items.len() === 20)
+json([seen])
+"#
+            ),
+            Value::Str("[10]".into())
+        );
+        let error = run_test_source_error("a = [1,2,3,4,5,6,7,8,0]\na.map(x -> 1 % x)");
+        assert!(error.message.contains("modulo by zero"));
+        assert_eq!(error.span.unwrap().line, 2);
     }
 
     /// A failed speculative read must not publish the successful prefix twice.
@@ -11808,7 +11895,7 @@ for i in 0..10 step -2 {
     #[test]
     fn set_property_rejects_native_method_receiver_cycle() {
         let vm = Vm::new();
-        let object = Value::Object(Rc::new(RefCell::new(IndexMap::new())));
+        let object = Value::object(IndexMap::new());
         let method = vm
             .get_property(&object, &Value::Str("keys".to_string()), false)
             .expect("object prototype method should be able to read");
@@ -11821,7 +11908,7 @@ for i in 0..10 step -2 {
     /// Ordinary scalar writes should not be accidentally damaged by circular reference checks.
     #[test]
     fn set_property_keeps_scalar_assignment_fast_path() {
-        let object = Value::Object(Rc::new(RefCell::new(IndexMap::new())));
+        let object = Value::object(IndexMap::new());
 
         Vm::set_property(
             &object,
