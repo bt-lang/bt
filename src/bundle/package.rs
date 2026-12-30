@@ -10,7 +10,7 @@ use crate::bundle::builder::collect_resource_files;
 use crate::bundle::reader::{seal, ArchiveReader};
 use crate::error::BtError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -106,6 +106,50 @@ pub struct BtrPackage {
     inner: Arc<BtrPackageInner>,
 }
 
+/// Decompressed frontend files live only as long as this verified package. The
+/// count limit also bounds metadata for tiny files. Large media bypasses the cache.
+#[derive(Default)]
+struct AssetCache {
+    /// Most recently requested entry first.
+    entries: VecDeque<(String, Arc<[u8]>)>,
+    /// Sum of the exact byte slices retained by this cache.
+    bytes: usize,
+}
+
+impl AssetCache {
+    /// Maximum number of assets kept per open package.
+    const LIMIT: usize = 64;
+    /// Maximum retained payload across all entries in an open package.
+    const BUDGET: usize = 8 * 1024 * 1024;
+    /// Do not evict the working set for a single large download.
+    const MAX_ASSET: usize = 2 * 1024 * 1024;
+
+    /// Clone only an Arc while holding the cache lock.
+    fn get(&mut self, name: &str) -> Option<Arc<[u8]>> {
+        let i = self.entries.iter().position(|(path, _)| path == name)?;
+        if i != 0 {
+            let entry = self.entries.remove(i)?;
+            self.entries.push_front(entry);
+        }
+        Some(Arc::clone(&self.entries.front()?.1))
+    }
+
+    /// Concurrent misses can finish in either order, but each path occupies one slot.
+    fn insert(&mut self, name: &str, bytes: &[u8]) {
+        if bytes.len() > Self::MAX_ASSET || self.entries.iter().any(|(key, _)| key == name) {
+            return;
+        }
+        while self.entries.len() >= Self::LIMIT || self.bytes + bytes.len() > Self::BUDGET {
+            let Some((_, old)) = self.entries.pop_back() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+        self.bytes += bytes.len();
+        self.entries.push_front((name.to_owned(), Arc::from(bytes)));
+    }
+}
+
 /// Shared internal BTR state.
 struct BtrPackageInner {
     /// Original package path displayed in errors and validation results.
@@ -118,6 +162,8 @@ struct BtrPackageInner {
     entries: BTreeMap<String, String>,
     /// Serializes access while reusing the ZIP central directory and compressed bytes to avoid reparsing each request.
     archive: Mutex<ZipArchive<ArchiveReader>>,
+    /// Only the protocol may populate this after its backend path checks.
+    assets: Mutex<AssetCache>,
     /// Compressed package size in bytes.
     package_bytes: u64,
     /// Total expanded size of all entries in bytes.
@@ -194,6 +240,7 @@ impl BtrPackage {
                 config,
                 entries,
                 archive: Mutex::new(archive),
+                assets: Mutex::default(),
                 package_bytes,
                 uncompressed_bytes,
             }),
@@ -230,6 +277,24 @@ impl BtrPackage {
         self.read_limited(path, MAX_BTR_ENTRY_BYTES)
     }
 
+    /// Serve an already authorized frontend resource without caching scripts read by the VM.
+    pub(crate) fn read_asset(&self, path: &str) -> Result<Vec<u8>, BtError> {
+        let hit = self
+            .inner
+            .assets
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(path));
+        if let Some(bytes) = hit {
+            return Ok(bytes.to_vec());
+        }
+        let bytes = self.read(path)?;
+        if let Ok(mut cache) = self.inner.assets.lock() {
+            cache.insert(path, &bytes);
+        }
+        Ok(bytes)
+    }
+
     /// Reads within a caller-supplied limit so small resources such as icons are not overallocated.
     pub fn read_limited(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, BtError> {
         validate_entry_path(path)?;
@@ -238,14 +303,13 @@ impl BtrPackage {
             .inner
             .entries
             .get(path)
-            .ok_or_else(|| BtError::Bundle(format!("BTR resource does not exist: {}", path)))?
-            .clone();
+            .ok_or_else(|| BtError::Bundle(format!("BTR resource does not exist: {}", path)))?;
         let mut archive = self
             .inner
             .archive
             .lock()
             .map_err(|_| BtError::Runtime("BTR read lock is poisoned".to_string()))?;
-        let mut entry = archive.by_name(&raw_name).map_err(|err| {
+        let mut entry = archive.by_name(raw_name).map_err(|err| {
             BtError::Bundle(format!("Failed to read BTR resource `{}`: {}", path, err))
         })?;
         if entry.size() > max_bytes {
@@ -278,12 +342,16 @@ impl BtrPackage {
 
     /// Lists project resources without exposing the internal `btr.json` to the application.
     pub fn list(&self) -> Vec<String> {
+        self.resource_names().map(str::to_owned).collect()
+    }
+
+    /// Scan the index for native files without cloning every frontend asset path.
+    pub(crate) fn resource_names(&self) -> impl Iterator<Item = &str> {
         self.inner
             .entries
             .keys()
-            .filter(|name| name.as_str() != BTR_MANIFEST_PATH)
-            .cloned()
-            .collect()
+            .map(String::as_str)
+            .filter(|name| *name != BTR_MANIFEST_PATH)
     }
 }
 
@@ -643,6 +711,30 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// The protocol cache bounds keys and expanded bytes and refreshes hot entries.
+    #[test]
+    fn asset_cache_is_bounded_and_evicts_cold_files() {
+        let mut cache = AssetCache::default();
+        for i in 0..AssetCache::LIMIT {
+            cache.insert(&i.to_string(), &[i as u8]);
+        }
+        assert_eq!(&*cache.get("0").unwrap(), &[0]);
+        cache.insert("another", &[9]);
+        assert!(cache.get("1").is_none());
+        assert!(cache.get("0").is_some());
+        cache.insert("another", &[2]);
+        assert_eq!(&*cache.get("another").unwrap(), &[9]);
+        cache.insert("huge", &vec![7; AssetCache::MAX_ASSET + 1]);
+        assert!(cache.get("huge").is_none());
+        let data = vec![5; AssetCache::MAX_ASSET];
+        for i in 0..6 {
+            cache.insert(&format!("large-{i}"), &data);
+        }
+        assert_eq!(cache.bytes, AssetCache::BUDGET);
+        assert!(cache.get("large-0").is_none());
+        assert!(cache.get("large-5").is_some());
+    }
+
     /// A BTR can be built, reopened, and read on demand.
     #[test]
     fn builds_and_reads_btr_package() {
@@ -670,6 +762,11 @@ mod tests {
         assert_eq!(package.manifest().format_version, BTR_FORMAT_VERSION);
         assert_eq!(package.config().app.name, "BtrDemo");
         assert_eq!(package.read("index.html").unwrap(), b"<h1>BTR</h1>");
+        assert_eq!(package.read_asset("index.html").unwrap(), b"<h1>BTR</h1>");
+        let mut copy = package.read_asset("index.html").unwrap();
+        copy[0] = b'!';
+        assert_eq!(package.read_asset("index.html").unwrap(), b"<h1>BTR</h1>");
+        assert!(package.read_limited("index.html", 3).is_err());
         assert!(!package.list().contains(&BTR_MANIFEST_PATH.to_string()));
         drop(package);
         let _ = fs::remove_dir_all(dir);

@@ -14,6 +14,7 @@
     "allow-event-listener",
     "allow-window-control",
     "allow-bt-call",
+    "allow-bt-call-batch",
     "allow-project-bootstrap",
     "allow-desktop-api",
     "allow-screen-tools",

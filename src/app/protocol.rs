@@ -1,6 +1,6 @@
 use crate::app::runtime::{AppRuntime, AppState};
 use std::path::{Component, Path};
-use std::sync::OnceLock;
+use std::sync::{MutexGuard, OnceLock};
 use tauri::http::{header, Request, Response, StatusCode, Uri};
 use tauri::{Builder, Manager, Runtime};
 
@@ -13,7 +13,7 @@ pub fn register_bt_protocol<R: Runtime>(builder: Builder<R>) -> Builder<R> {
     builder.register_uri_scheme_protocol("bt", |ctx, request| {
         let state = ctx.app_handle().state::<AppState>();
         let response = match state.lock_runtime() {
-            Ok(runtime) => match build_response(&runtime, &request) {
+            Ok(runtime) => match build_response(runtime, &request) {
                 Ok(response) => response,
                 Err(response) => response,
             },
@@ -28,20 +28,22 @@ pub fn register_bt_protocol<R: Runtime>(builder: Builder<R>) -> Builder<R> {
 
 /// Builds a protocol response for the request.
 fn build_response(
-    runtime: &AppRuntime,
+    runtime: MutexGuard<'_, AppRuntime>,
     request: &Request<Vec<u8>>,
 ) -> Result<Response<Vec<u8>>, Response<Vec<u8>>> {
     let requested_path = match resource_path_from_uri(request.uri()) {
         Ok(path) => path,
         Err(status) => return Err(error_response(status, "Invalid resource path")),
     };
-    let path = resolve_protocol_resource_path(runtime, requested_path);
+    let path = resolve_protocol_resource_path(&runtime, requested_path);
 
     if trace_protocol() {
         println!("bt:// request: {} -> {}", request.uri(), path);
     }
 
-    if path == crate::app::html::ERROR_ENTRY {
+    if path == crate::app::html::ERROR_ENTRY
+        || path == runtime.config.app.entry.trim_start_matches('/')
+    {
         if let Some(html) = runtime.startup_error_html.as_ref() {
             return Ok(html_response(html.as_bytes().to_vec()));
         }
@@ -53,15 +55,24 @@ fn build_response(
         ));
     }
 
-    if is_private_resource(runtime, &path) {
+    if is_private_resource(&runtime, &path) {
         return Err(error_response(StatusCode::NOT_FOUND, "Resource not found"));
     }
 
-    match runtime.resource.read(&path) {
+    // Snapshot authorization and the resource from the same generation, then release
+    // the application mutex before touching the filesystem or inflating an archive.
+    let fallback = static_spa_fallback_entry(&runtime, &path);
+    let resource = runtime.resource.clone();
+    drop(runtime);
+    let read = |name: &str| match &resource {
+        crate::app::resource::ResourceSource::Btr(package) => package.read_asset(name),
+        other => other.read(name),
+    };
+    match read(&path) {
         Ok(bytes) => Ok(resource_response(&path, bytes)),
         Err(err) => {
-            if let Some(entry) = static_spa_fallback_entry(runtime, &path) {
-                if let Ok(bytes) = runtime.resource.read(&entry) {
+            if let Some(entry) = fallback {
+                if let Ok(bytes) = read(&entry) {
                     return Ok(resource_response(&entry, bytes));
                 }
             }
@@ -363,6 +374,7 @@ mod tests {
             config,
             resource: ResourceSource::Embedded(&[]),
             bt_vm: None,
+            pending_vm: None,
             server: None,
             startup_error_html: None,
             startup_error_message: None,

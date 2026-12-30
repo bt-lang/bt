@@ -29,6 +29,7 @@ mod value;
 mod vm;
 mod web;
 
+/// Probe the executable once and pass the result through desktop command dispatch.
 fn main() {
     let current_exe = std::env::current_exe().ok();
 
@@ -46,7 +47,7 @@ fn main() {
 
     // Keep recognizing the former underscore spelling so existing copied runtimes continue to start in App mode.
     if has_bundle || exe_name.contains("bt-app") || exe_name.contains("bt_app") {
-        bt_app::main();
+        bt_app::main(has_bundle);
     } else {
         bt_cli::main();
     }

@@ -33,7 +33,7 @@ pub fn create_main_window(
 ) -> Result<(), BtError> {
     let icon = {
         let state = app.state::<crate::app::runtime::AppState>();
-        let runtime = state.lock_runtime()?;
+        let runtime = state.lock_for_window()?;
         crate::app::icon::load_window_icon(&runtime.resource, config)?
     };
     let storage_dir = webview_storage_dir(app, config)?;
@@ -241,15 +241,15 @@ fn native_shadow(config: &AppJson) -> bool {
 
 /// Returns the built-in startup loading script for an opaque main window.
 ///
-/// A closed Shadow DOM isolates the loading screen from project styles. It remains visible for
-/// at least 180 ms after load. Transparent windows stay hidden until the first frame is ready.
+/// Keep the background covered while styles and scripts load. Removing the host at load
+/// lets the next paint show the application without imposing a minimum animation time.
+/// Transparent windows stay hidden until the first page finishes loading.
 fn startup_loading_script(transparent: bool) -> &'static str {
     if transparent {
         ""
     } else {
         r#"
 (() => {
-  const startedAt = performance.now();
   const mount = () => {
     if (document.getElementById("__bt_startup_loading__")) return;
     const host = document.createElement("div");
@@ -289,10 +289,7 @@ fn startup_loading_script(transparent: bool) -> &'static str {
       <div></div>
     `;
     document.documentElement.appendChild(host);
-    window.addEventListener("load", () => {
-      const delay = Math.max(0, 180 - (performance.now() - startedAt));
-      window.setTimeout(() => host.remove(), delay);
-    }, { once: true });
+    window.addEventListener("load", () => host.remove(), { once: true });
   };
   if (document.documentElement) mount();
   else document.addEventListener("DOMContentLoaded", mount, { once: true });
@@ -489,6 +486,8 @@ mod tests {
     fn startup_loading_script_respects_transparency() {
         assert!(startup_loading_script(false).contains("__bt_startup_loading__"));
         assert!(startup_loading_script(false).contains("bt-startup-spin"));
+        assert!(!startup_loading_script(false).contains("setTimeout"));
+        assert!(startup_loading_script(false).contains("host.remove()"));
         assert_eq!(startup_loading_script(true), "");
     }
 

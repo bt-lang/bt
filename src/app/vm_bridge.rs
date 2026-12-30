@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,14 +75,118 @@ impl Drop for AppVmWorker {
     }
 }
 
-/// A BT function call requested by the frontend.
+/// One validated request to the long-lived VM, with one queue slot per batch.
+pub(super) enum VmCalls {
+    /// Preserve the legacy single-argument form as well as positional arguments.
+    Single(String, JsonValue),
+    /// Execute a bounded sequence without interleaving other frontend requests.
+    Batch(Vec<(String, JsonValue)>),
+}
+
+impl VmCalls {
+    /// Validate every descriptor before running the first potentially stateful function.
+    pub(super) fn batch(payload: &JsonValue) -> Result<Self, String> {
+        let calls = payload
+            .as_array()
+            .filter(|v| (1..=128).contains(&v.len()))
+            .ok_or("bt.call_batch() requires an array of 1 to 128 calls")?;
+        let mut validated = Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            let name = call
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("Missing function name at batch index {index}"))?;
+            let args = match call.get("args") {
+                None => JsonValue::Array(Vec::new()),
+                Some(args) if args.is_array() => args.clone(),
+                _ => return Err(format!("Expected an argument array at batch index {index}")),
+            };
+            validated.push((name.to_owned(), args));
+        }
+        Ok(Self::Batch(validated))
+    }
+
+    /// Stop on the first error. Earlier side effects are retained, as with separate calls.
+    fn run(self, vm: &mut Vm) -> Result<String, String> {
+        match self {
+            Self::Single(name, args) => call_vm(vm, &name, args),
+            Self::Batch(calls) => {
+                let mut out = String::from("[");
+                for (index, (name, args)) in calls.into_iter().enumerate() {
+                    if index > 0 {
+                        vm.drain_timer_events();
+                        vm.drain_task_events();
+                        out.push(',');
+                    }
+                    let item = call_vm(vm, &name, args)
+                        .map_err(|err| format!("BT batch index {index} ({name}): {err}"))?;
+                    out.push_str(&item);
+                }
+                out.push(']');
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Resolve a Tauri response on the VM thread without a second executor hop.
+type Completion = Box<dyn FnOnce(Result<String, String>) + Send>;
+
+/// Reject abandoned requests even if the worker unexpectedly exits.
+struct VmReply {
+    /// Taken before invocation, so success, failure and drop are mutually exclusive.
+    complete: Option<Completion>,
+}
+
+impl VmReply {
+    /// Deliver the result exactly once, without holding the queue lock.
+    fn send(mut self, result: Result<String, String>) {
+        if let Some(reply) = self.complete.take() {
+            reply(result);
+        }
+    }
+}
+
+impl Drop for VmReply {
+    /// A worker failure must not leave queued frontend promises pending forever.
+    fn drop(&mut self) {
+        if let Some(reply) = self.complete.take() {
+            reply(Err("BT VM did not return a call result".into()));
+        }
+    }
+}
+
+/// A pending frontend request and its single-use reply.
 struct AppVmRequest {
-    /// Name of the BT global function to call.
-    name: String,
-    /// JSON arguments supplied by the frontend.
-    args: JsonValue,
-    /// One-shot response channel for the call result.
-    reply: Sender<Result<JsonValue, String>>,
+    /// Work submitted in native arrival order.
+    calls: VmCalls,
+    /// Asynchronous completion carrying the serialized Tauri response.
+    reply: VmReply,
+}
+
+/// Initialization checkpoint shared by directory and packaged applications.
+#[derive(Debug)]
+pub(super) struct AppVmStartup {
+    /// Own the worker and its temporary native files even if startup is abandoned.
+    handle: AppVmHandle,
+    /// First document access must observe top-level effects or a startup error.
+    initialized: Receiver<Result<(), String>>,
+}
+
+impl AppVmStartup {
+    /// Commit the initialized handle only after main.bt has finished successfully.
+    pub(super) fn wait(self) -> Result<AppVmHandle, BtError> {
+        self.initialized
+            .recv()
+            .map_err(|_| {
+                BtError::Runtime(
+                    "BT VM worker did not return an initialization result after startup".into(),
+                )
+            })?
+            .map_err(BtError::Runtime)?;
+        Ok(self.handle)
+    }
 }
 
 /// Keep-alive handle for the App VM's temporary project directory.
@@ -99,28 +203,46 @@ impl Drop for AppVmTempDir {
 }
 
 impl AppVmHandle {
-    /// Calls a global function registered by `main.bt` in the long-lived VM.
-    pub fn call(&self, name: String, args: JsonValue) -> Result<JsonValue, String> {
-        let (reply, result) = mpsc::channel();
-        let request = AppVmRequest { name, args, reply };
-        let calls = {
-            let calls = self
-                .worker
-                .calls
-                .lock()
-                .map_err(|_| "BT VM call channel is poisoned".to_string())?;
-            calls
-                .as_ref()
-                .cloned()
-                .ok_or_else(|| "BT VM worker has exited".to_string())?
+    /// Enqueue in WebView arrival order. The result callback posts directly to Tauri
+    /// from the VM worker and never waits for a JavaScript acknowledgement.
+    pub(super) fn enqueue(
+        &self,
+        calls: VmCalls,
+        complete: impl FnOnce(Result<String, String>) + Send + 'static,
+    ) {
+        let request = AppVmRequest {
+            calls,
+            reply: VmReply {
+                complete: Some(Box::new(complete)),
+            },
         };
-        calls.try_send(request).map_err(|err| match err {
-            TrySendError::Full(_) => "BT VM call queue is full; please try again later".to_string(),
-            TrySendError::Disconnected(_) => "BT VM worker has exited".to_string(),
-        })?;
-        result
-            .recv()
-            .map_err(|_| "BT VM did not return a call result".to_string())?
+        let result = match self.worker.calls.lock() {
+            Ok(channel) => match channel.as_ref() {
+                Some(sender) => sender.try_send(request),
+                None => Err(TrySendError::Disconnected(request)),
+            },
+            Err(_) => Err(TrySendError::Disconnected(request)),
+        };
+        match result {
+            Ok(()) => {}
+            Err(TrySendError::Full(request)) => request.reply.send(Err(
+                "BT VM call queue is full; please try again later".into(),
+            )),
+            Err(TrySendError::Disconnected(request)) => {
+                request.reply.send(Err("BT VM worker has exited".into()))
+            }
+        }
+    }
+
+    /// Observe a complete round trip from a synchronous unit test.
+    #[cfg(test)]
+    fn call(&self, name: String, args: JsonValue) -> Result<JsonValue, String> {
+        let (reply, result) = mpsc::channel();
+        self.enqueue(VmCalls::Single(name, args), move |outcome| {
+            let _ = reply.send(outcome);
+        });
+        let json = result.recv().map_err(|err| err.to_string())??;
+        serde_json::from_str(&json).map_err(|err| err.to_string())
     }
 
     /// Shuts down the long-lived VM and waits for managed processes, timers, and temporary directories to be dropped.
@@ -130,11 +252,11 @@ impl AppVmHandle {
 }
 
 /// Starts a long-lived BT VM when `app.main` is configured in app.json.
-pub fn start_app_vm(
+pub(super) fn begin_app_vm(
     resource: &ResourceSource,
     project_dir: &Path,
     main: Option<&str>,
-) -> Result<Option<AppVmHandle>, BtError> {
+) -> Result<Option<AppVmStartup>, BtError> {
     let Some(main) = main.map(str::trim).filter(|path| !path.is_empty()) else {
         return Ok(None);
     };
@@ -170,25 +292,16 @@ pub fn start_app_vm(
         })
         .map_err(|err| BtError::Runtime(format!("Failed to create BT VM worker: {}", err)))?;
 
-    match initialized.recv() {
-        Ok(Ok(())) => Ok(Some(AppVmHandle {
+    Ok(Some(AppVmStartup {
+        handle: AppVmHandle {
             worker: Arc::new(AppVmWorker {
                 calls: Mutex::new(Some(calls)),
                 thread: Mutex::new(Some(worker_thread)),
             }),
             temp_dir,
-        })),
-        Ok(Err(message)) => {
-            let _ = worker_thread.join();
-            Err(BtError::Runtime(message))
-        }
-        Err(_) => {
-            let _ = worker_thread.join();
-            Err(BtError::Runtime(
-                "BT VM worker did not return an initialization result after startup".to_string(),
-            ))
-        }
-    }
+        },
+        initialized,
+    }))
 }
 
 /// Prepared App VM project directory.
@@ -228,22 +341,22 @@ fn prepare_app_vm_project(
             };
             // Native components and extension discovery still require physical paths.
             // The app's scripts, HTML, JS, and other static assets stay in the archive.
-            for name in package.list() {
+            for name in package.resource_names() {
                 if !name.starts_with("extension/")
                     && !name.starts_with("extensions/")
                     && !matches!(
-                        Path::new(&name).extension().and_then(|s| s.to_str()),
+                        Path::new(name).extension().and_then(|s| s.to_str()),
                         Some("bts" | "dll" | "so" | "dylib")
                     )
                 {
                     continue;
                 }
-                validate_materialized_path(&name)?;
-                let output = prepared.root.join(&name);
+                validate_materialized_path(name)?;
+                let output = prepared.root.join(name);
                 if let Some(parent) = output.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(output, package.read(&name)?)?;
+                fs::write(output, package.read(name)?)?;
             }
             bt_path::PACKAGE_ROOTS
                 .get_or_init(Default::default)
@@ -370,16 +483,14 @@ fn run_vm_loop(vm: &mut Vm, requests: Receiver<AppVmRequest>) {
             }
         };
         if let Some(request) = request {
-            let result = call_vm(vm, &request.name, request.args);
-            let _ = request.reply.send(result);
-            vm.drain_timer_events();
-            vm.drain_task_events();
+            request.reply.send(request.calls.run(vm));
+            // The next iteration drains both inboxes before waiting again.
         }
     }
 }
 
 /// Calls the specified BT function in the long-lived VM and converts its return value to JSON.
-fn call_vm(vm: &mut Vm, name: &str, args: JsonValue) -> Result<JsonValue, String> {
+fn call_vm(vm: &mut Vm, name: &str, args: JsonValue) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("bt.call() function name cannot be empty".to_string());
@@ -390,7 +501,7 @@ fn call_vm(vm: &mut Vm, name: &str, args: JsonValue) -> Result<JsonValue, String
     let result = vm
         .call_global(name, args)
         .map_err(|err| err.to_string())
-        .and_then(|value| bt_value_to_json_value(&value));
+        .and_then(|value| serialize_result(&value));
     vm.clear_output();
     result
 }
@@ -425,8 +536,31 @@ fn json_to_bt_value(value: JsonValue) -> Value {
         JsonValue::String(value) => Value::Str(value),
         JsonValue::Array(values) => {
             let mut output = Vec::with_capacity(values.len());
+            // Adjacent, small records can share field names just like parse_json().
+            // Each row still owns its values. A mutation promotes only its own row.
+            let mut layout: Option<Rc<[String]>> = None;
             for value in values {
-                output.push(json_to_bt_value(value));
+                match value {
+                    JsonValue::Object(fields) if (1..=16).contains(&fields.len()) => {
+                        let (keys, row) = match &layout {
+                            Some(keys) if keys.iter().eq(fields.keys()) => {
+                                let row = fields.into_values().map(json_to_bt_value).collect();
+                                (Rc::clone(keys), row)
+                            }
+                            _ => {
+                                let (names, row): (Vec<_>, Vec<_>) = fields
+                                    .into_iter()
+                                    .map(|(key, v)| (key, json_to_bt_value(v)))
+                                    .unzip();
+                                let keys: Rc<[String]> = names.into();
+                                layout = Some(Rc::clone(&keys));
+                                (keys, row)
+                            }
+                        };
+                        output.push(Value::decoded_record(keys, row));
+                    }
+                    other => output.push(json_to_bt_value(other)),
+                }
             }
             Value::Array(Rc::new(RefCell::new(output)))
         }
@@ -454,10 +588,19 @@ fn json_number_to_bt_value(value: JsonNumber) -> Value {
     value.as_f64().map(Value::Float).unwrap_or(Value::Null)
 }
 
-/// Uses Value's standard JSON output and converts it to a JSON value suitable for a Tauri command response.
-fn bt_value_to_json_value(value: &Value) -> Result<JsonValue, String> {
-    serde_json::from_str(&value.to_json_string())
-        .map_err(|err| format!("BT return value cannot be converted to JSON: {}", err))
+/// Encode scalar replies directly. Structured replies retain the original JSON
+/// key ordering, number normalization and nesting limit at the WebView boundary.
+fn serialize_result(value: &Value) -> Result<String, String> {
+    let invalid = |err| format!("BT return value cannot be converted to JSON: {err}");
+    match value {
+        Value::Str(text) => serde_json::to_string(text).map_err(invalid),
+        Value::Int(_) | Value::Bool(_) | Value::Empty | Value::Null => Ok(value.to_json_string()),
+        _ => {
+            let json = value.to_json_string();
+            let normalized = serde_json::from_str::<JsonValue>(&json).map_err(invalid)?;
+            serde_json::to_string(&normalized).map_err(invalid)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -488,8 +631,10 @@ mod tests {
         let path = root.join("probe.btr");
         write_portable(&path, &mut built.bytes).unwrap();
         let source = ResourceSource::Btr(BtrPackage::open(&path).unwrap());
-        let vm = start_app_vm(&source, &root, Some("main.bt"))
+        let vm = begin_app_vm(&source, &root, Some("main.bt"))
             .unwrap()
+            .unwrap()
+            .wait()
             .unwrap();
         let dir = vm.temp_dir.as_ref().unwrap().path.clone();
         assert_eq!(
@@ -504,6 +649,96 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     use serde_json::json;
+
+    /// Successful and cancelled responses each complete exactly once.
+    #[test]
+    fn completion_is_delivered_even_when_the_worker_stops() {
+        for delivered in [true, false] {
+            let (send, recv) = mpsc::channel();
+            let reply = VmReply {
+                complete: Some(Box::new(move |r| send.send(r).unwrap())),
+            };
+            if delivered {
+                reply.send(Ok("42".into()));
+            } else {
+                drop(reply);
+            }
+            assert_eq!(recv.recv().unwrap().is_ok(), delivered);
+            assert!(recv.try_recv().is_err());
+        }
+    }
+
+    /// Batch admission validates the entire list before running any user code.
+    #[test]
+    fn batches_validate_arguments_and_bound_work() {
+        for calls in [
+            json!([]),
+            json!([{"name":"ok"},{"name":" "}]),
+            json!([{"name":"ok","args":{}}]),
+            JsonValue::Array(vec![json!({"name":"ok"}); 129]),
+        ] {
+            assert!(VmCalls::batch(&calls).is_err());
+        }
+        assert!(VmCalls::batch(&JsonValue::Array(vec![json!({"name":"ok"}); 128])).is_ok());
+    }
+
+    /// One VM keeps its state, including earlier side effects when a later call fails.
+    #[test]
+    fn batches_preserve_order_and_stop_at_first_failure() {
+        let mut vm = init_vm_from_main(
+            "main.bt",
+            "count = 0\nfn next() { count += 1\n return count }\nfn pass(x) { x }",
+            PathBuf::from("."),
+            PathBuf::from("."),
+        )
+        .unwrap();
+        let calls = VmCalls::batch(&json!([
+            {"name":"next"}, {"name":"pass","args":[{"input":[null,42]}]},
+            {"name":"pass"}, {"name":"next"}
+        ]))
+        .unwrap();
+        let output: JsonValue = serde_json::from_str(&calls.run(&mut vm).unwrap()).unwrap();
+        assert_eq!(output, json!([1,{"input":[null,42]},null,2]));
+        let failing =
+            VmCalls::batch(&json!([{"name":"next"},{"name":"unknown"},{"name":"next"}])).unwrap();
+        assert!(failing.run(&mut vm).unwrap_err().contains("index 1"));
+        assert_eq!(call_vm(&mut vm, "next", json!([])).unwrap(), "4");
+    }
+
+    /// Shared layouts must not alias row values, nested arrays or mutable properties.
+    #[test]
+    fn compact_bridge_records_preserve_shapes_and_independent_mutations() {
+        let input = json!([{"z":0,"a":[true]}, {"z":1,"a":[false]}, {"y":2}, null, {}, 4]);
+        let value = json_to_bt_value(input.clone());
+        assert_eq!(serialize_result(&value).unwrap(), input.to_string());
+        let Value::Array(rows) = &value else {
+            panic!("expected rows")
+        };
+        let rows = rows.borrow();
+        let Value::Object(first) = &rows[0] else {
+            panic!("expected an object")
+        };
+        first.borrow_mut().insert("z".into(), Value::Int(42));
+        let mut expected = input;
+        expected[0]["z"] = json!(42);
+        assert_eq!(serialize_result(&value).unwrap(), expected.to_string());
+    }
+
+    /// JSON sent directly to Tauri must retain string escaping and legacy object ordering.
+    #[test]
+    fn serialized_results_match_the_previous_json_contract() {
+        for v in [
+            json!("a\\b\"c\n中\u{0000}"),
+            json!([1,2,null,{"z":0,"a":1}]),
+            json!(-43.5),
+            json!(false),
+        ] {
+            let result = serialize_result(&json_to_bt_value(v.clone())).unwrap();
+            assert_eq!(serde_json::from_str::<JsonValue>(&result).unwrap(), v);
+        }
+        assert_eq!(serialize_result(&Value::Empty).unwrap(), "null");
+        assert_eq!(serialize_result(&Value::Null).unwrap(), "null");
+    }
 
     /// The JSON array from `window.bt.call(name, ...args)` is expanded into positional BT arguments.
     #[test]
@@ -520,7 +755,7 @@ mod tests {
             call_vm(&mut vm, "add", json!([20, 22])).expect("multi-argument call should succeed");
 
         assert_eq!(
-            value,
+            serde_json::from_str::<JsonValue>(&value).unwrap(),
             json!({
                 "error": false,
                 "message": "ok",
@@ -544,7 +779,7 @@ mod tests {
             .expect("object-argument call should succeed");
 
         assert_eq!(
-            value,
+            serde_json::from_str::<JsonValue>(&value).unwrap(),
             json!({
                 "error": false,
                 "message": "ok",

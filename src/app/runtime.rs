@@ -3,7 +3,7 @@ use crate::app::config::{
 };
 use crate::app::resource::ResourceSource;
 use crate::app::server::AppServerHandle;
-use crate::app::vm_bridge::AppVmHandle;
+use crate::app::vm_bridge::{AppVmHandle, AppVmStartup};
 use crate::bundle::footer::read_bundle_from_exe;
 use crate::bundle::package::BtrPackage;
 use crate::error::BtError;
@@ -20,7 +20,7 @@ use url::Url;
 /// remain unchanged.
 pub struct AppState {
     /// Current runtime shared by protocols, commands, and hot reload.
-    pub runtime: Mutex<AppRuntime>,
+    runtime: Mutex<AppRuntime>,
     /// Whether this process allows development-mode hot reload.
     pub dev_reload: bool,
 }
@@ -34,8 +34,15 @@ impl AppState {
         }
     }
 
-    /// Locks the current runtime.
+    /// Wait for the backend before serving the first document or accepting a command.
     pub fn lock_runtime(&self) -> Result<MutexGuard<'_, AppRuntime>, BtError> {
+        let mut runtime = self.lock_for_window()?;
+        runtime.complete_startup();
+        Ok(runtime)
+    }
+
+    /// Window creation needs only configuration and the icon, both independent of main.bt.
+    pub(super) fn lock_for_window(&self) -> Result<MutexGuard<'_, AppRuntime>, BtError> {
         self.runtime
             .lock()
             .map_err(|_| BtError::Runtime("desktop runtime state lock is poisoned".to_string()))
@@ -50,7 +57,7 @@ impl AppState {
 }
 
 /// Shared desktop application runtime state.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AppRuntime {
     /// Current desktop project root.
     pub project_dir: PathBuf,
@@ -64,6 +71,8 @@ pub struct AppRuntime {
     pub resource: ResourceSource,
     /// Long-lived BT VM handle for frontend `window.bt.call()` requests.
     pub bt_vm: Option<AppVmHandle>,
+    /// Backend initialization overlapping native window creation for a static entry.
+    pub(super) pending_vm: Option<AppVmStartup>,
     /// Handle to the local web service started in server mode.
     pub server: Option<AppServerHandle>,
     /// Standard error-page HTML returned directly by the protocol layer after startup or hot-reload failure.
@@ -86,11 +95,25 @@ pub enum AppSource {
 }
 
 impl AppRuntime {
+    /// Publish the ready VM exactly once, or serve the standard error page on failure.
+    fn complete_startup(&mut self) {
+        if let Some(startup) = self.pending_vm.take() {
+            match startup.wait() {
+                Ok(vm) => self.bt_vm = Some(vm),
+                Err(err) => {
+                    eprintln!("Startup error: {err}");
+                    attach_runtime_error(self, "BT App failed to start", &err.to_string());
+                }
+            }
+        }
+    }
+
     /// Releases runtime resources such as the long-lived VM and local service.
     pub fn shutdown(&mut self) {
         if let Some(vm) = self.bt_vm.take() {
             vm.shutdown();
         }
+        self.pending_vm = None;
         self.server = None;
     }
 }
@@ -134,6 +157,12 @@ pub fn start_app(target: Option<PathBuf>, app_args: Vec<String>) -> Result<(), B
     #[cfg(not(any(windows, target_os = "linux")))]
     let open_requests = ();
 
+    // A forwarded launch must never run top-level BT code, extract native files or bind ports.
+    let runtime = if runtime.source == AppSource::EmbeddedExe {
+        finish_runtime(runtime, true)
+    } else {
+        runtime
+    };
     crate::app::console::configure_app_console(runtime.config.dev.console);
     if runtime.source == AppSource::EmbeddedExe && runtime.app_args.is_empty() {
         crate::app::file_association::register(&runtime.config)?;
@@ -153,112 +182,112 @@ pub fn start_app(target: Option<PathBuf>, app_args: Vec<String>) -> Result<(), B
     );
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    let commands = crate::app::commands::with_vm_calls(tauri::generate_handler![
+        crate::app::api::surface::surface_freeze,
+        crate::app::api::surface::surface_read,
+        crate::app::api::surface::surface_import,
+        crate::app::api::surface::surface_release,
+        crate::app::api::surface::surface_copy,
+        crate::app::api::surface::surface_save,
+        crate::app::api::surface::surface_window_create,
+        crate::app::api::surface::surface_window_close,
+        crate::app::api::surface::surface_message,
+        crate::app::commands::credential_store,
+        crate::app::commands::credential_has,
+        crate::app::commands::credential_delete,
+        crate::app::commands::http_stream_start,
+        crate::app::commands::http_stream_cancel,
+        crate::app::commands::workspace_open,
+        crate::app::commands::workspace_close,
+        crate::app::commands::workspace_list,
+        crate::app::commands::workspace_read,
+        crate::app::commands::workspace_atomic_write,
+        crate::app::commands::process_start,
+        crate::app::commands::process_status,
+        crate::app::commands::process_stop,
+        crate::app::commands::process_stop_task,
+        crate::app::commands::data_cleanup_prepare,
+        crate::app::commands::data_cleanup_confirm,
+        crate::app::commands::data_store,
+        crate::app::commands::data_load,
+        crate::app::commands::window_set_title,
+        crate::app::commands::window_set_size,
+        crate::app::commands::window_set_position,
+        crate::app::commands::window_placement,
+        crate::app::commands::window_set_background_color,
+        crate::app::commands::window_set_fullscreen,
+        crate::app::commands::window_set_resizable,
+        crate::app::commands::window_minimize,
+        crate::app::commands::window_maximize,
+        crate::app::commands::window_restore,
+        crate::app::commands::window_close,
+        crate::app::commands::window_close_now,
+        crate::app::commands::window_hide,
+        crate::app::commands::window_show,
+        crate::app::commands::window_focus,
+        crate::app::commands::window_center,
+        crate::app::commands::window_is_fullscreen,
+        crate::app::commands::window_is_maximized,
+        crate::app::commands::window_is_minimized,
+        crate::app::commands::window_is_visible,
+        crate::app::commands::window_set_always_on_top,
+        crate::app::commands::window_is_always_on_top,
+        crate::app::commands::window_set_decorations,
+        crate::app::commands::window_set_skip_taskbar,
+        crate::app::commands::window_set_close_mode,
+        crate::app::commands::window_set_close_intercept,
+        crate::app::commands::window_drag,
+        crate::app::commands::window_start_resize,
+        crate::app::commands::window_flash,
+        crate::app::commands::window_open_devtools,
+        crate::app::commands::dialog_open_file,
+        crate::app::commands::dialog_open_files,
+        crate::app::commands::dialog_open_dir,
+        crate::app::commands::dialog_save_file,
+        crate::app::commands::dialog_message,
+        crate::app::commands::dialog_confirm,
+        crate::app::commands::tray_enable,
+        crate::app::commands::tray_disable,
+        crate::app::commands::tray_set_icon,
+        crate::app::commands::tray_set_tooltip,
+        crate::app::commands::tray_set_menu,
+        crate::app::commands::clipboard_read_text,
+        crate::app::commands::clipboard_write_text,
+        crate::app::commands::clipboard_clear,
+        crate::app::commands::screen_pick_color,
+        crate::app::commands::screen_capture_area,
+        crate::app::commands::shortcut_register,
+        crate::app::commands::shortcut_unregister,
+        crate::app::commands::shortcut_unregister_all,
+        crate::app::commands::screen_overlay_sample,
+        crate::app::commands::screen_overlay_pick,
+        crate::app::commands::screen_overlay_capture,
+        crate::app::commands::screen_overlay_cancel,
+        crate::app::commands::notify_permission_state,
+        crate::app::commands::notify_request_permission,
+        crate::app::commands::notify_show,
+        crate::app::commands::app_version,
+        crate::app::commands::app_info,
+        crate::app::commands::app_run,
+        crate::app::commands::app_engine_version,
+        crate::app::commands::app_platform,
+        crate::app::commands::app_open_url,
+        crate::app::commands::app_open_path,
+        crate::app::commands::app_reveal_path,
+        crate::app::commands::app_quit,
+        crate::app::commands::app_args,
+        crate::app::commands::app_take_open_requests,
+        crate::app::commands::app_documents_dir,
+        crate::app::commands::app_watch_path,
+        crate::app::commands::app_unwatch_path,
+        crate::app::commands::project_create,
+        crate::app::commands::project_restart
+    ]);
     crate::app::protocol::register_bt_protocol(builder)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![
-            crate::app::api::surface::surface_freeze,
-            crate::app::api::surface::surface_read,
-            crate::app::api::surface::surface_import,
-            crate::app::api::surface::surface_release,
-            crate::app::api::surface::surface_copy,
-            crate::app::api::surface::surface_save,
-            crate::app::api::surface::surface_window_create,
-            crate::app::api::surface::surface_window_close,
-            crate::app::api::surface::surface_message,
-            crate::app::commands::bt_call,
-            crate::app::commands::credential_store,
-            crate::app::commands::credential_has,
-            crate::app::commands::credential_delete,
-            crate::app::commands::http_stream_start,
-            crate::app::commands::http_stream_cancel,
-            crate::app::commands::workspace_open,
-            crate::app::commands::workspace_close,
-            crate::app::commands::workspace_list,
-            crate::app::commands::workspace_read,
-            crate::app::commands::workspace_atomic_write,
-            crate::app::commands::process_start,
-            crate::app::commands::process_status,
-            crate::app::commands::process_stop,
-            crate::app::commands::process_stop_task,
-            crate::app::commands::data_cleanup_prepare,
-            crate::app::commands::data_cleanup_confirm,
-            crate::app::commands::data_store,
-            crate::app::commands::data_load,
-            crate::app::commands::window_set_title,
-            crate::app::commands::window_set_size,
-            crate::app::commands::window_set_position,
-            crate::app::commands::window_placement,
-            crate::app::commands::window_set_background_color,
-            crate::app::commands::window_set_fullscreen,
-            crate::app::commands::window_set_resizable,
-            crate::app::commands::window_minimize,
-            crate::app::commands::window_maximize,
-            crate::app::commands::window_restore,
-            crate::app::commands::window_close,
-            crate::app::commands::window_close_now,
-            crate::app::commands::window_hide,
-            crate::app::commands::window_show,
-            crate::app::commands::window_focus,
-            crate::app::commands::window_center,
-            crate::app::commands::window_is_fullscreen,
-            crate::app::commands::window_is_maximized,
-            crate::app::commands::window_is_minimized,
-            crate::app::commands::window_is_visible,
-            crate::app::commands::window_set_always_on_top,
-            crate::app::commands::window_is_always_on_top,
-            crate::app::commands::window_set_decorations,
-            crate::app::commands::window_set_skip_taskbar,
-            crate::app::commands::window_set_close_mode,
-            crate::app::commands::window_set_close_intercept,
-            crate::app::commands::window_drag,
-            crate::app::commands::window_start_resize,
-            crate::app::commands::window_flash,
-            crate::app::commands::window_open_devtools,
-            crate::app::commands::dialog_open_file,
-            crate::app::commands::dialog_open_files,
-            crate::app::commands::dialog_open_dir,
-            crate::app::commands::dialog_save_file,
-            crate::app::commands::dialog_message,
-            crate::app::commands::dialog_confirm,
-            crate::app::commands::tray_enable,
-            crate::app::commands::tray_disable,
-            crate::app::commands::tray_set_icon,
-            crate::app::commands::tray_set_tooltip,
-            crate::app::commands::tray_set_menu,
-            crate::app::commands::clipboard_read_text,
-            crate::app::commands::clipboard_write_text,
-            crate::app::commands::clipboard_clear,
-            crate::app::commands::screen_pick_color,
-            crate::app::commands::screen_capture_area,
-            crate::app::commands::shortcut_register,
-            crate::app::commands::shortcut_unregister,
-            crate::app::commands::shortcut_unregister_all,
-            crate::app::commands::screen_overlay_sample,
-            crate::app::commands::screen_overlay_pick,
-            crate::app::commands::screen_overlay_capture,
-            crate::app::commands::screen_overlay_cancel,
-            crate::app::commands::notify_permission_state,
-            crate::app::commands::notify_request_permission,
-            crate::app::commands::notify_show,
-            crate::app::commands::app_version,
-            crate::app::commands::app_info,
-            crate::app::commands::app_run,
-            crate::app::commands::app_engine_version,
-            crate::app::commands::app_platform,
-            crate::app::commands::app_open_url,
-            crate::app::commands::app_open_path,
-            crate::app::commands::app_reveal_path,
-            crate::app::commands::app_quit,
-            crate::app::commands::app_args,
-            crate::app::commands::app_take_open_requests,
-            crate::app::commands::app_documents_dir,
-            crate::app::commands::app_watch_path,
-            crate::app::commands::app_unwatch_path,
-            crate::app::commands::project_create,
-            crate::app::commands::project_restart
-        ])
+        .invoke_handler(commands)
         .manage(crate::app::api::ApiState::new())
         .manage(crate::app::api::production::ProductionState::new())
         .manage(crate::app::api::screen::ScreenState::new())
@@ -326,13 +355,16 @@ fn load_initial_runtime(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
             let config = package.config().clone();
-            let runtime = finish_runtime(resource_runtime(
-                project_dir,
-                config,
-                ResourceSource::Btr(package),
-                AppSource::ExternalBtr,
-                app_args,
-            ));
+            let runtime = finish_runtime(
+                resource_runtime(
+                    project_dir,
+                    config,
+                    ResourceSource::Btr(package),
+                    AppSource::ExternalBtr,
+                    app_args,
+                ),
+                true,
+            );
             return Ok((runtime, false));
         }
         if target.is_dir() {
@@ -355,13 +387,13 @@ fn load_initial_runtime(
         let package = BtrPackage::from_reader(bytes, current_exe)?;
         let config = package.config().clone();
         let resource = ResourceSource::Btr(package);
-        let runtime = finish_runtime(resource_runtime(
+        let runtime = resource_runtime(
             project_dir,
             config,
             resource,
             AppSource::EmbeddedExe,
             app_args,
-        ));
+        );
         return Ok((runtime, false));
     }
 
@@ -376,13 +408,16 @@ fn load_initial_runtime(
     let index_html_path = project_dir.join("index.html");
     if index_html_path.is_file() {
         let mut runtime = match create_default_app_json_for_index(&project_dir) {
-            Ok(config) => finish_runtime(resource_runtime(
-                project_dir.clone(),
-                config,
-                ResourceSource::Directory(project_dir),
-                AppSource::Directory,
-                Vec::new(),
-            )),
+            Ok(config) => finish_runtime(
+                resource_runtime(
+                    project_dir.clone(),
+                    config,
+                    ResourceSource::Directory(project_dir),
+                    AppSource::Directory,
+                    Vec::new(),
+                ),
+                true,
+            ),
             Err(err) => dev_error_runtime(project_dir, err.to_string()),
         };
         runtime.app_args = app_args;
@@ -424,13 +459,16 @@ fn load_dev_runtime_from_app_json_with_fallback(
     previous_config: Option<&AppJson>,
 ) -> AppRuntime {
     match load_app_json_from_path(&project_dir.join("app.json")) {
-        Ok(config) => finish_runtime(resource_runtime(
-            project_dir.to_path_buf(),
-            config,
-            ResourceSource::Directory(project_dir.to_path_buf()),
-            AppSource::Directory,
-            Vec::new(),
-        )),
+        Ok(config) => finish_runtime(
+            resource_runtime(
+                project_dir.to_path_buf(),
+                config,
+                ResourceSource::Directory(project_dir.to_path_buf()),
+                AppSource::Directory,
+                Vec::new(),
+            ),
+            previous_config.is_none(),
+        ),
         Err(err) => match previous_config {
             Some(config) => {
                 reload_error_runtime(project_dir.to_path_buf(), err.to_string(), config)
@@ -455,6 +493,7 @@ fn resource_runtime(
         config,
         resource,
         bt_vm: None,
+        pending_vm: None,
         server: None,
         startup_error_html: None,
         startup_error_message: None,
@@ -506,6 +545,7 @@ fn starter_runtime(project_dir: PathBuf) -> AppRuntime {
         config: crate::app::starter::default_starter_config(),
         resource: ResourceSource::Embedded(crate::app::starter::STARTER_RESOURCES),
         bt_vm: None,
+        pending_vm: None,
         server: None,
         startup_error_html: None,
         startup_error_message: None,
@@ -523,7 +563,7 @@ fn error_config() -> AppJson {
 }
 
 /// Initializes server.bt and the long-lived VM, then validates the window entry point.
-fn finish_runtime(mut runtime: AppRuntime) -> AppRuntime {
+fn finish_runtime(mut runtime: AppRuntime, initial: bool) -> AppRuntime {
     let mut startup_error = None;
     if runtime.resource.exists("server.bt") {
         match crate::app::server::start_app_server(&runtime) {
@@ -538,19 +578,26 @@ fn finish_runtime(mut runtime: AppRuntime) -> AppRuntime {
 
     if startup_error.is_none() {
         match resolve_main_script(&runtime) {
-            Ok(main) => match crate::app::vm_bridge::start_app_vm(
+            Ok(main) => match crate::app::vm_bridge::begin_app_vm(
                 &runtime.resource,
                 &runtime.project_dir,
                 main.as_deref(),
             ) {
-                Ok(vm) => runtime.bt_vm = vm,
+                Ok(startup) => {
+                    runtime.pending_vm = startup;
+                    // External URLs cannot be gated by the bt:// protocol. Reload also needs
+                    // a final URL before it swaps out the previous runtime.
+                    if !initial || runtime.config.app.mode != "static" || runtime.server.is_some() {
+                        runtime.complete_startup();
+                    }
+                }
                 Err(err) => startup_error = Some(err.to_string()),
             },
             Err(err) => startup_error = Some(err.to_string()),
         }
     }
 
-    if startup_error.is_none() {
+    if startup_error.is_none() && runtime.startup_error_html.is_none() {
         if let Err(err) = resolve_runtime_external_url(&runtime) {
             startup_error = Some(err.to_string());
         }
@@ -700,6 +747,28 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A static first page cannot bypass VM initialization, including failed startup.
+    #[test]
+    fn first_access_waits_for_ready_vm_or_publishes_error_page() {
+        let dir = fresh_temp_dir("first-access");
+        fs::write(dir.join("index.html"), "hello").unwrap();
+        fs::write(
+            dir.join("app.json"),
+            r#"{"app":{"name":"Probe","entry":"index.html","main":"main.bt"}}"#,
+        )
+        .unwrap();
+        for (script, valid) in [("fn ping() { 42 }", true), ("fn invalid( {", false)] {
+            fs::write(dir.join("main.bt"), script).unwrap();
+            let state = AppState::new(load_dev_runtime_from_app_json(&dir), true);
+            assert!(state.lock_for_window().unwrap().pending_vm.is_some());
+            let runtime = state.lock_runtime().unwrap();
+            assert!(runtime.pending_vm.is_none());
+            assert_eq!(runtime.bt_vm.is_some(), valid);
+            assert_eq!(runtime.startup_error_html.is_some(), !valid);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A hot-reload error runtime retains the last valid window and development settings.
     #[test]

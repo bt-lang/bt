@@ -116,8 +116,26 @@ pub fn script(enable_refresh_shortcuts: bool, enable_devtools_shortcuts: bool) -
       on_closed(callback) { return listenTauri("bt://surface/closed", callback); }
     },
     /** Call a BT global function registered in app.main. */
-    call(name, ...args) {
-      return invoke("bt_call", { name, args });
+    async call(name, ...args) {
+      // Deliver the same DOM event in the originating top-level page. This saves a
+      // second native-to-WebView script evaluation on every ordinary round trip.
+      const localEvent = window === window.top && typeof name === "string";
+      let ok = false;
+      try {
+        const result = await invoke("bt_call", { name, args, localEvent });
+        ok = true;
+        return result;
+      } finally {
+        if (localEvent) {
+          window.dispatchEvent(new CustomEvent("bt://backend/event", {
+            detail: { name, ok, at: Date.now() }
+          }));
+        }
+      }
+    },
+    /** Run one ordered batch in the current VM, rejecting on the first failed call. */
+    call_batch(calls) {
+      return invoke("bt_call_batch", { calls });
     },
     /** Project commands for the setup page. */
     project: {
@@ -557,11 +575,36 @@ pub fn script(enable_refresh_shortcuts: bool, enable_devtools_shortcuts: bool) -
 mod tests {
     use super::script;
 
+    /// Check the generated permissions that the desktop WebView actually uses.
+    #[test]
+    fn desktop_capability_allows_both_vm_commands() {
+        let acl: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/acl-manifests.json"
+        )))
+        .unwrap();
+        let capabilities: serde_json::Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/capabilities.json")))
+                .unwrap();
+        for (name, command) in [
+            ("allow-bt-call", "bt_call"),
+            ("allow-bt-call-batch", "bt_call_batch"),
+        ] {
+            let allowed = &acl["__app-acl__"]["permissions"][name]["commands"]["allow"];
+            assert!(allowed.as_array().unwrap().iter().any(|x| x == command));
+            let grants = &capabilities["default"]["permissions"];
+            assert!(grants.as_array().unwrap().iter().any(|x| x == name));
+            let overlay = &capabilities["screen-overlay"]["permissions"];
+            assert!(!overlay.as_array().unwrap().iter().any(|x| x == name));
+        }
+    }
+
     /// The bridge must expose the known documents directory, multiple listeners, and awaitable closing APIs.
     #[test]
     fn script_contains_session_safety_apis() {
         let bridge = script(false, false);
         assert!(bridge.contains("documents_dir()"));
+        assert!(bridge.contains("bt_call_batch"));
         assert!(bridge.contains("watchId: watch_id"));
         assert!(bridge.contains("on_close_requested(callback)"));
         assert!(bridge.contains("close_now()"));

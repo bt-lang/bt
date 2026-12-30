@@ -2,32 +2,85 @@ use crate::app::api::{self, ApiState};
 use crate::app::resource::ResourceSource;
 use crate::app::runtime::{AppRuntime, AppState};
 use crate::app::starter::CreateProjectInput;
+use crate::app::vm_bridge::VmCalls;
 use crate::permission::{self, Capability};
 use serde_json::{json, Value as JsonValue};
 use std::path::PathBuf;
-#[cfg(any(windows, target_os = "linux"))]
+use tauri::ipc::{Invoke, InvokeBody, InvokeResponseBody};
 use tauri::Manager;
 use tauri::{AppHandle, State, WebviewWindow};
 
-/// Call a BT function registered in `main.bt`.
-#[tauri::command]
-pub fn bt_call(
-    state: State<AppState>,
-    window: WebviewWindow,
-    name: String,
-    args: JsonValue,
-) -> Result<JsonValue, String> {
-    let vm = {
-        let runtime = state.lock_runtime().map_err(|err| err.to_string())?;
-        runtime
-            .bt_vm
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| "The current application has no app.main configured, so BT functions cannot be called".to_string())?
-    };
-    let result = vm.call(name.clone(), args);
-    api::production::dispatch_backend_event(&window, &name, result.is_ok());
-    result
+/// Keep admission in WebView delivery order. Spawning an async task before enqueueing
+/// could reorder concurrent calls that read or modify the same persistent VM state.
+/// Tauri resolves the application ACL before entering this handler.
+pub(super) fn with_vm_calls(
+    other: impl Fn(Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let batch = match invoke.message.command() {
+            "bt_call" => false,
+            "bt_call_batch" => true,
+            _ => return other(invoke),
+        };
+        if invoke.acl.is_none() {
+            invoke
+                .resolver
+                .reject("BT call is not allowed by the current capability");
+            return true;
+        }
+        let webview = invoke.message.webview_ref();
+        let Some(window) = webview.get_webview_window(webview.label()) else {
+            invoke.resolver.reject("BT calls require a WebView window");
+            return true;
+        };
+        let InvokeBody::Json(body) = invoke.message.payload() else {
+            invoke.resolver.reject("BT calls require JSON arguments");
+            return true;
+        };
+        let calls = if batch {
+            VmCalls::batch(&body["calls"])
+        } else {
+            match (body["name"].as_str(), body.get("args")) {
+                (Some(name), Some(args)) => Ok(VmCalls::Single(name.to_owned(), args.clone())),
+                _ => Err("bt.call() requires a function name and arguments".to_string()),
+            }
+        };
+        let calls = match calls {
+            Ok(calls) => calls,
+            Err(err) => {
+                invoke.resolver.reject(err);
+                return true;
+            }
+        };
+        let event = match &calls {
+            VmCalls::Single(name, _) if body["localEvent"] != true => {
+                Some((window.clone(), name.clone()))
+            }
+            _ => None,
+        };
+        let state = window.state::<AppState>();
+        let vm = match state.lock_runtime() {
+            Ok(runtime) => runtime.bt_vm.clone(),
+            Err(err) => {
+                invoke.resolver.reject(err.to_string());
+                return true;
+            }
+        };
+        let Some(vm) = vm else {
+            invoke.resolver.reject("The current application has no app.main configured, so BT functions cannot be called");
+            return true;
+        };
+        // Tauri's resolver is single-use and thread-safe. The worker owns only the
+        // completion, never a VM handle or application mutex that could delay shutdown.
+        let resolver = invoke.resolver;
+        vm.enqueue(calls, move |result| {
+            if let Some((window, name)) = event {
+                api::production::dispatch_backend_event(&window, &name, result.is_ok());
+            }
+            resolver.respond(result.map(InvokeResponseBody::Json).map_err(Into::into));
+        });
+        true
+    }
 }
 
 /// Save an API key in a plaintext JSON file under the current user's hidden application data directory.

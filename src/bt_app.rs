@@ -10,8 +10,8 @@ use std::path::PathBuf;
 pub const INTERNAL_RUN_BTR_ARG: &str = "--bt-runtime-run-btr-v1";
 
 /// Starts the BT desktop application tool.
-pub fn main() {
-    if let Err(err) = run() {
+pub fn main(is_bundled_app: bool) {
+    if let Err(err) = run(is_bundled_app) {
         if !crate::app::dependency::show_friendly_startup_error(&err) {
             eprintln!("{}", err);
         }
@@ -19,7 +19,8 @@ pub fn main() {
     }
 }
 
-fn run() -> Result<(), BtError> {
+/// Resolve a command without reopening the executable for the same bundle marker.
+fn run(is_bundled_app: bool) -> Result<(), BtError> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(INTERNAL_RUN_BTR_ARG) {
         let path = args.get(2).ok_or_else(|| {
@@ -28,11 +29,6 @@ fn run() -> Result<(), BtError> {
         let app_args = trailing_app_args(&args, 3);
         return crate::app::runtime::start_app(Some(PathBuf::from(path)), app_args);
     }
-    let is_bundled_app = std::env::current_exe()
-        .ok()
-        .as_deref()
-        .map(crate::bundle::footer::has_bundle_injected)
-        .unwrap_or(false);
     if is_bundled_app {
         // Remaining arguments come from file associations or the user and are not bt-app commands.
         return crate::app::runtime::start_app(None, args.into_iter().skip(1).collect());
