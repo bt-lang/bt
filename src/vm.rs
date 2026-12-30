@@ -1333,14 +1333,20 @@ struct TryHandler {
 }
 
 impl Vm {
-    /// Creates a new VM.
+    /// Construct a test VM without an explicit project directory.
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_normalized_root(PathBuf::from("."))
+    }
+
+    /// Construct a fresh VM with a root prepared once when a site was mounted.
+    pub(crate) fn with_normalized_root(project_root: PathBuf) -> Self {
         BtRuntime::init_start_snapshot();
         Self {
             globals: HashMap::new(),
             global_constants: HashSet::new(),
             output: String::new(),
-            project_root: PathBuf::from("."),
+            project_root,
             source_stack: Vec::new(),
             current_span: None,
             current_function: None,
@@ -1378,15 +1384,12 @@ impl Vm {
     /// The caller must explicitly pass in the normal script entry directory, Web site root directory or desktop project root directory.
     /// Prevents path resolution from falling back to the process startup directory.
     pub fn with_project_root(project_root: impl Into<PathBuf>) -> Self {
-        let mut vm = Self::new();
-        vm.set_project_root(project_root);
-        vm
+        Self::with_normalized_root(Self::normalized_root(&project_root.into()))
     }
 
-    /// Updates the project root directory of the current VM.
-    pub fn set_project_root(&mut self, project_root: impl Into<PathBuf>) {
-        let project_root = bt_path::normalize_path(project_root.into());
-        self.project_root = PathBuf::from(bt_path::path_text(&project_root));
+    /// Apply the same platform-specific display rules to CLI and site roots.
+    pub(crate) fn normalized_root(project_root: &Path) -> PathBuf {
+        PathBuf::from(bt_path::path_text(&bt_path::normalize_path(project_root)))
     }
 
     /// Loads extensions into the current project root directory and injects global entries.
@@ -1971,7 +1974,26 @@ impl Vm {
     pub fn run_with_value(&mut self, chunk: &Chunk) -> Result<(String, Value), VmError> {
         self.with_execution_context(|vm| {
             let signal = vm.execute_chunk(chunk, None, None, None)?;
-            vm.value_from_signal(signal)
+            let value = vm.value_from_signal(signal)?;
+            Ok((vm.output.clone(), value))
+        })
+    }
+
+    /// Execute a cached chunk while retaining buffered output for resident callers.
+    #[cfg(any(feature = "extensions", test))]
+    pub fn run_with_value_owned(&mut self, chunk: Rc<Chunk>) -> Result<(String, Value), VmError> {
+        let value = self.run_owned_entry(chunk)?;
+        Ok((self.output.clone(), value))
+    }
+
+    /// Transfer a completed request body without duplicating the buffer. On
+    /// failure the VM retains its output for the existing error renderer.
+    pub(crate) fn run_web_entry(&mut self, chunk: Rc<Chunk>) -> Result<String, VmError> {
+        let value = self.run_owned_entry(chunk)?;
+        Ok(if self.output.is_empty() {
+            value.to_string()
+        } else {
+            std::mem::take(&mut self.output)
         })
     }
 
@@ -1979,24 +2001,20 @@ impl Vm {
     ///
     /// Web services repeatedly execute the same entry file. Passing an `Rc<Chunk>` lets functions,
     /// closures, and class instances reference the cached owner instead of cloning its bytecode per request.
-    pub fn run_with_value_owned(&mut self, chunk: Rc<Chunk>) -> Result<(String, Value), VmError> {
+    fn run_owned_entry(&mut self, chunk: Rc<Chunk>) -> Result<Value, VmError> {
         self.with_execution_context(|vm| {
             let signal = vm.execute_chunk(chunk.as_ref(), None, None, Some(chunk.clone()))?;
             vm.value_from_signal(signal)
         })
     }
 
-    /// Converts bytecode execution signals into output and return values required by the web/caller.
-    fn value_from_signal(&self, signal: ExecSignal) -> Result<(String, Value), VmError> {
-        let value = match signal {
-            ExecSignal::Return(value) => value,
-            ExecSignal::Exit(value) => value,
-            ExecSignal::Throw(value) => {
-                return Err(self.throw_error(0, value));
-            }
-            ExecSignal::Done => Value::Empty,
-        };
-        Ok((self.output.clone(), value))
+    /// Resolve a terminal signal independently of the caller's output ownership.
+    fn value_from_signal(&self, signal: ExecSignal) -> Result<Value, VmError> {
+        match signal {
+            ExecSignal::Return(value) | ExecSignal::Exit(value) => Ok(value),
+            ExecSignal::Throw(value) => Err(self.throw_error(0, value)),
+            ExecSignal::Done => Ok(Value::Empty),
+        }
     }
 
     /// Calls the BT function that has been registered in the global environment.
@@ -10038,6 +10056,133 @@ json(rows)
             value,
             Value::Str(r#"[{"a":2,"z":{"n":11},"b":"x"},{"a":3},{"q":null}]"#.into())
         );
+    }
+
+    /// Exercise a shared record layout, Unicode text, mixed arithmetic and
+    /// scalar captures. Expanding one late record must not replay any writes.
+    #[test]
+    fn compact_batches_commit_once_after_late_layout_changes() {
+        let rows = (0..96)
+            .map(|i| format!(r#"{{"n":{i},"qty":"2","tag":"  Ä京  ","fee":null}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = r#"
+rows = '[ROWS]'.parse_json()
+total = 0
+mass = 0.0
+for r in rows {
+    if r.fee === null {
+        total += r.n * int(r.qty)
+        mass += r.n * 0.5
+        label = r.tag.trim().to_lowercase()
+    }
+}
+fn charge(rows, limit, extra) {
+    let count = 0
+    let selected = rows.filter(x -> x.n >= limit)
+    let values = selected.map(fn(x) { count++; x.n * int(x.qty) + extra })
+    let rolling = 0
+    let sums = values.map(fn(x) { rolling += x; rolling + 1 })
+    [count, selected[0] === rows[limit], values[60], sums[0], rolling]
+}
+println json([total, mass, label, r === rows[95], charge(rows, 10, 3)])
+rows[70].qty = "3"
+rows[70].delete("fee")
+println json([rows[70].fee === empty, rows[71].fee === null, charge(rows, 10, 3)])
+rows[80] = {n:80,qty:"2",tag:"x",other:0}
+println json(charge(rows, 10, 3))
+"#
+        .replace("ROWS", &rows);
+        let chunk = compile_test_entry(&source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(
+                vm.run(&chunk).unwrap().lines().collect::<Vec<_>>(),
+                [
+                    r#"[9120,2280,"ä京",true,[86,true,143,24,9288]]"#,
+                    "[true,true,[86,true,213,24,9358]]",
+                    "[86,true,213,24,9358]",
+                ]
+            );
+        }
+    }
+
+    /// A failed scalar guard must replay the original bindings exactly once.
+    /// Arithmetic errors keep the original call site and source line.
+    #[test]
+    fn compact_callbacks_preserve_error_prefix_and_shadowing() {
+        let (output, _) = run_test_source_with_output(
+            r#"
+fn checked(items) {
+    let calls = 0
+    let visit = fn(n) { calls++; n + 1 }
+    items.map(visit)
+    calls + 0
+}
+items = []
+for i in 70 { items.push(i + 1) }
+items[52] = 'end'
+println checked(items)
+fn choose(items, int) { items.map(x -> int(x) + 1) }
+fn bump(x) { x + 5 }
+println choose(items, bump)[60]
+"#,
+        );
+        assert_eq!(output.lines().collect::<Vec<_>>(), ["70", "67"]);
+        let error = run_test_source_error(
+            "items=[]; for i in 70 { items.push(i+1) }; items[52]=0\nitems.map(fn(n){ 9 % n })",
+        );
+        assert!(error.message.contains("modulo by zero"));
+        assert_eq!(error.span.unwrap().line, 2);
+    }
+
+    /// Only completed pure calls on this owner and these arguments may be
+    /// reused. A bounded frame, changed target or effect must run normally.
+    #[test]
+    fn recursive_results_match_bounded_frames_and_preserve_effects() {
+        let source = r#"
+fn tree(n) { if n < 2 {return n}; tree(n-1) + tree(n-2) }
+fn choose(n,k) {
+    if k == 0 {return 1}
+    if n == k {return 1}
+    choose(n-1,k-1) + choose(n-1,k)
+}
+visits = 0
+fn counted(n) {
+    if n < 1 { visits++; return 1 }
+    counted(n-1) + counted(n-1)
+}
+println json([tree(7),choose(6,2),choose(6,3),counted(4),visits])
+fn sum(n) { if n < 1 {return 0}; n + sum(n-1) }
+fn tail(n,t) { if n < 1 {return t}; tail(n-1,t+n) }
+fn traverse(n) { if n >= 16 {return n}; traverse(n*2)+traverse(n*2+1) }
+total = 0
+for i in 14 { total += sum(i%6) + tail(i%6,1) }
+println json([total,traverse(1)])
+saved = tree
+tree = fn(n) { n * 3 }
+println saved(5)
+"#;
+        let chunk = compile_test_entry(source);
+        for bounded in [false, true] {
+            let mut vm = Vm::new();
+            if bounded {
+                vm.execution_budget =
+                    Some(crate::io::ExecutionBudget::new(Duration::from_secs(5)).unwrap());
+            }
+            assert_eq!(
+                vm.run(&chunk).unwrap().lines().collect::<Vec<_>>(),
+                ["[13,15,20,16,16]", "[156,376]", "21"]
+            );
+        }
+        let err =
+            run_test_source_error("fn fail(n) { if n < 1 { return 0 }\n n % fail(n-1) }\nfail(4)");
+        assert!(err.message.contains("modulo by zero"));
+        assert_eq!(err.span.unwrap().line, 2);
     }
 
     /// Compare private numeric execution with bounded full frames, including

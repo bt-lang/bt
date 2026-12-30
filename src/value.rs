@@ -246,6 +246,28 @@ impl BtObject {
         }
     }
 
+    /// Hold the shared layout for exactly one scan. A mutated row is expanded
+    /// into a map, so it can never pass the pointer check below by accident.
+    pub(crate) fn record_layout(&self) -> Option<Rc<[String]>> {
+        match &*self.fields.try_borrow().ok()? {
+            ObjectFields::Record { keys, .. } => Some(Rc::clone(keys)),
+            _ => None,
+        }
+    }
+
+    /// Validate the complete field order once and borrow all columns together.
+    /// The live layout reference rules out address reuse during the scan.
+    #[inline]
+    pub(crate) fn record_values(&self, layout: &Rc<[String]>) -> Option<Ref<'_, [Value]>> {
+        Ref::filter_map(self.fields.try_borrow().ok()?, |fields| match fields {
+            ObjectFields::Record { keys, values } if Rc::ptr_eq(keys, layout) => {
+                Some(values.as_slice())
+            }
+            _ => None,
+        })
+        .ok()
+    }
+
     /// Read a scalar field without binding a method or cloning a reference.
     #[inline]
     pub(crate) fn scalar_field(&self, key: &str, index: &mut usize) -> Option<Value> {

@@ -111,7 +111,7 @@ pub(crate) struct WebSiteConfig {
 /// Shared state for Salvo requests.
 #[derive(Clone, Debug)]
 struct SiteState {
-    /// Project root of the current Web site.
+    /// Normalized VM root, shared by all requests for this site.
     project_root: PathBuf,
     /// BT entry script executed for each request.
     entry_path: PathBuf,
@@ -326,7 +326,7 @@ fn site_router(site: &WebSiteConfig) -> Result<Router, String> {
         entry_path: project_root.join(&site.entry_file),
         #[cfg(feature = "extensions")]
         extension_manager,
-        project_root,
+        project_root: Vm::normalized_root(&project_root),
         file_temp_path: PathBuf::from(&site.file_temp_path),
     };
     let mut router = Router::new().hoop(affix_state::inject(Arc::new(state)));
@@ -482,8 +482,10 @@ async fn eval_request(
         .clone();
     let limits = web_resource_limits()?;
     let snapshot = build_http_snapshot(req, depot, &state, limits).await?;
-    let result =
-        crate::io::run_blocking_async(None, move || eval_request_blocking(state, snapshot)).await?;
+    let result = crate::io::run_blocking_async(None, move || {
+        eval_request_blocking(state, snapshot, limits.response_body_bytes)
+    })
+    .await?;
     if result.response.file.is_none() && result.content.len() > limits.response_body_bytes {
         return Err(format!(
             "Web response body size of {} bytes exceeds the {}-byte limit",
@@ -492,11 +494,10 @@ async fn eval_request(
         ));
     }
 
-    let response_file = result.response.file.clone();
-    write_response_controls(res, &result.response, response_file.is_none())?;
+    write_response_controls(res, &result.response, result.response.file.is_none())?;
     write_cookies(req, res, result.cookies.as_ref())?;
-    write_session(depot, result.session)?;
-    if let Some(path) = response_file {
+    depot.set_session(result.session);
+    if let Some(path) = result.response.file {
         res.send_file(PathBuf::from(path), req.headers()).await;
     } else if let Err(err) = res.write_body(result.content) {
         eprintln!("Failed to write response body: {}", err);
@@ -508,32 +509,28 @@ async fn eval_request(
 fn eval_request_blocking(
     state: Arc<SiteState>,
     snapshot: WebRequestSnapshot,
+    output_limit: usize,
 ) -> Result<WebEvalResult, String> {
     let context = request_context_from_snapshot(snapshot)?;
     let response_state = Rc::new(RefCell::new(BtWebResponse::new()));
-    let mut vm = Vm::with_project_root(&state.project_root);
+    let mut vm = Vm::with_normalized_root(state.project_root.clone());
     #[cfg(feature = "extensions")]
-    vm.set_extension_manager(state.extension_manager.clone())?;
+    if let Some(manager) = &state.extension_manager {
+        vm.set_extension_manager(Some(manager.clone()))?;
+    }
     vm.set_web_response(response_state.clone());
-    vm.set_output_limit(web_resource_limits()?.response_body_bytes);
+    vm.set_output_limit(output_limit);
     inject_context(&mut vm, context);
 
     let chunk = compile_cached_file(&state.entry_path, false)?;
-    let (output, value) = match vm.run_with_value_owned(chunk) {
+    let content = match vm.run_web_entry(chunk) {
         Ok(result) => result,
         Err(err) => return Err(format_error_after_output(vm.output(), err)),
     };
-    let content = if output.is_empty() {
-        value.to_string()
-    } else {
-        output
-    };
-    let response = response_state.borrow().clone();
+    // The script is finished. Move the owned headers and paths to the handler.
+    let response = response_state.replace(BtWebResponse::new());
     let cookies = cookie_map_from_value(web_context_field(&vm, "cookie"));
-    let session = web_context_field(&vm, "session")
-        .as_ref()
-        .map(value_to_json)
-        .unwrap_or(serde_json::Value::Null);
+    let session = response_session(web_context_field(&vm, "session"))?;
 
     Ok(WebEvalResult {
         content,
@@ -572,8 +569,8 @@ struct WebEvalResult {
     response: BtWebResponse,
     /// Cookie field after the script finishes; `None` for non-objects means cookies are unchanged.
     cookies: Option<IndexMap<String, String>>,
-    /// Session JSON value after the script finishes.
-    session: serde_json::Value,
+    /// Serialized on the blocking worker so large sessions cannot stall network I/O.
+    session: Session,
 }
 
 /// Web request snapshot that can be moved across threads.
@@ -1188,17 +1185,23 @@ fn write_cookies(
     Ok(())
 }
 
-/// Writes the Session back to the depot.
-fn write_session(depot: &mut Depot, value: serde_json::Value) -> Result<(), String> {
+/// Prepare the same fresh session for every response, including anonymous
+/// requests. Empty objects need no JSON tree or temporary serialized buffer.
+fn response_session(value: Option<Value>) -> Result<Session, String> {
+    let serialized;
+    let text = match value {
+        Some(Value::Object(fields)) if fields.len() == 0 => "{}",
+        None | Some(Value::Null | Value::Empty) => "null",
+        Some(value) => {
+            serialized = serde_json::to_string(&value_to_json(&value)).unwrap_or_default();
+            serialized.as_str()
+        }
+    };
     let mut session = Session::new();
     session
-        .insert(
-            "__bt_session_json",
-            serde_json::to_string(&value).unwrap_or_default(),
-        )
+        .insert("__bt_session_json", text)
         .map_err(|err| format!("Failed to write Session: {}", err))?;
-    depot.set_session(session);
-    Ok(())
+    Ok(session)
 }
 
 /// Converts the Cookie object after script completion into a string map that can cross threads.
@@ -1279,6 +1282,26 @@ fn value_to_json(value: &Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moving serialization to the worker must retain the string payload
+    /// expected by the session middleware, including explicit null.
+    #[test]
+    fn response_session_round_trips_empty_and_structured_values() {
+        for (value, expected) in [
+            (None, serde_json::Value::Null),
+            (Some(Value::Empty), serde_json::Value::Null),
+            (Some(Value::Null), serde_json::Value::Null),
+            (Some(object_value(IndexMap::new())), serde_json::json!({})),
+            (
+                Some(session_value(r#"{"a":[1,null,"京"]}"#.into())),
+                serde_json::json!({"a":[1,null,"京"]}),
+            ),
+        ] {
+            let session = response_session(value).unwrap();
+            let text = session.get::<String>("__bt_session_json").unwrap();
+            assert_eq!(value_to_json(&session_value(text)), expected);
+        }
+    }
 
     /// Session middleware cookies must stay outside the BT user-cookie object during migration.
     #[test]

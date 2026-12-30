@@ -53,6 +53,8 @@ enum Operation<'a> {
     Guard(usize, usize, fn(i64, i64) -> bool, usize),
     /// Execute a local-only function with the current numeric arguments.
     Invoke(usize, &'a FunctionChunk, Box<[usize]>),
+    /// Call a validated recurrence with this iteration's numeric inputs.
+    Recur(usize, [usize; 2], Box<Recurrence>),
     /// Compute a checked sum.
     Add(usize, usize, usize),
     /// Compute a checked difference.
@@ -411,6 +413,24 @@ impl<'a> Plan<'a> {
                             self.ops.push(Operation::Invoke(result, f, inputs));
                             result
                         }
+                        Input::Function(f)
+                            if f.params.len() == args.len()
+                                && f.chunk.code.len() <= MAX_LOOP_INSTRUCTIONS
+                                && (f.chunk.register_count as usize) < CALL_SLOTS
+                                && f.chunk.local_symbols.len() <= CALL_SLOTS =>
+                        {
+                            // The plan cannot write a function binding. Reuse its
+                            // validated code, never results from another iteration.
+                            let plan = Recurrence::compile(self.vm, f)?;
+                            let mut inputs = [self.slot(0); 2];
+                            for (slot, r) in inputs.iter_mut().zip(args) {
+                                *slot = regs.get_mut(*r as usize)?.take()?.number()?;
+                            }
+                            let result = self.slot(0);
+                            self.ops
+                                .push(Operation::Recur(result, inputs, Box::new(plan)));
+                            result
+                        }
                         Input::CodeAt(text) if args.len() == 1 => {
                             let index = regs.get_mut(args[0] as usize)?.take()?.number()?;
                             let result = self.slot(0);
@@ -484,6 +504,11 @@ impl<'a> Plan<'a> {
                         return None;
                     };
                     s[d] = fields.integer_field(key, index)?;
+                }
+                Operation::Recur(d, [a, b], ref mut plan) => {
+                    plan.memo.fill(None);
+                    let mut remaining = CALL_WORK;
+                    s[d] = plan.run([s[a], s[b]], CALL_DEPTH, &mut remaining)?;
                 }
                 Operation::Code(d, text, i, ref mut next, ref mut offset) => {
                     let index = usize::try_from(s[i].max(0)).ok()?;
@@ -1068,18 +1093,272 @@ struct IntegerCall<'a> {
 
 /// Keep stack use independent of the declared size of a script.
 const CALL_SLOTS: usize = 16;
+/// Both recursive execution paths fall back before growing beyond this depth.
+const CALL_DEPTH: u8 = 24;
+/// Bound speculative instructions across all descendants of an outer call.
+const CALL_WORK: usize = 1 << 21;
+/// A power of two so a collision requires one mask and two equality checks.
+const MEMO_CAPACITY: usize = 64;
+
+/// One comparison and its terminal value, all indexed into numeric slots.
+struct BaseCase {
+    /// Left comparison input.
+    left: usize,
+    /// Right comparison input.
+    right: usize,
+    /// Use the ordinary VM's integer comparison rules.
+    test: fn(i64, i64) -> bool,
+    /// Slot to return on success.
+    result: usize,
+}
+
+/// Arithmetic and calls consume earlier slots and append a single result.
+#[derive(Clone, Copy)]
+enum RecStep {
+    /// Checked addition.
+    Add(usize, usize),
+    /// Checked subtraction.
+    Sub(usize, usize),
+    /// Checked multiplication.
+    Mul(usize, usize),
+    /// Checked remainder.
+    Rem(usize, usize),
+    /// A call to this exact function, with one or two integer arguments.
+    Call(usize, usize),
+}
+
+/// A completed pure call. A hash collision must compare both full arguments.
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    /// Exact values of both inputs, with zero for an absent second argument.
+    inputs: [i64; 2],
+    /// Remaining depth when the result was proved.
+    depth: u8,
+    /// No references or runtime objects can escape a speculative frame.
+    value: i64,
+}
+
+/// Lower a small integer recurrence once per outer invocation. Inputs and
+/// literals are immutable, so recursive calls only need a compact value array.
+/// No writes, dynamic conversions, closures or back edges are accepted.
+struct Recurrence {
+    /// Initial values for the parameter, constant and result slots.
+    slots: [i64; CALL_SLOTS],
+    /// Terminal comparisons, evaluated in source order.
+    bases: Vec<BaseCase>,
+    /// Straight-line expression after the terminal cases.
+    steps: Vec<RecStep>,
+    /// Index of the first computed result after parameters and constants.
+    start: usize,
+    /// The expression's final result slot.
+    result: usize,
+    /// Bound total work independently of the call-depth limit.
+    cost: usize,
+    /// One small direct-mapped table only for branching recursion.
+    memo: Vec<Option<MemoEntry>>,
+}
+
+impl Recurrence {
+    /// Require an entire checked instruction sequence, including the owner
+    /// of every self call. Unsupported code remains in the scalar interpreter.
+    fn compile(vm: &Vm, f: &FunctionChunk) -> Option<Self> {
+        use Instruction::*;
+        let chunk = &f.chunk;
+        let mut code = chunk.code.as_slice();
+        if !matches!(f.params.len(), 1 | 2)
+            || !matches!(code.get(2), Some(JumpIfFalse { .. }))
+            || chunk.constants.len() > 6
+            || !code.iter().any(|op| matches!(op, Call { .. }))
+        {
+            return None;
+        }
+        let param = |id| f.params.iter().rposition(|p| p.symbol == id);
+        let start = 2 + chunk.constants.len();
+        let mut slots = [0; CALL_SLOTS];
+        for (index, value) in chunk.constants.iter().enumerate() {
+            let Value::Int(n) = value else { return None };
+            slots[index + 2] = *n;
+        }
+        let literal = |id: u32| (id < chunk.constants.len() as u32).then_some(id as usize + 2);
+        let load = |op: &Instruction, reg| match *op {
+            LoadGlobal { dst, symbol } if dst == reg => param(symbol),
+            LoadConst { dst, constant } if dst == reg => literal(constant),
+            _ => None,
+        };
+        let mut bases = Vec::with_capacity(2);
+        while let [a, Binary {
+            op,
+            lhs,
+            rhs: BinaryOperand::Constant(b),
+        }, JumpIfFalse { condition, target }, value, Return { src }, Jump { target: end }, rest @ ..] =
+            code
+        {
+            if lhs != condition || target != end || *end as usize != chunk.code.len() - rest.len() {
+                return None;
+            }
+            bases.push(BaseCase {
+                left: load(a, *lhs)?,
+                right: literal(*b)?,
+                test: Plan::comparison(op)?,
+                result: load(value, *src)?,
+            });
+            code = rest;
+        }
+        if let [a, b, Binary {
+            op,
+            lhs,
+            rhs: BinaryOperand::Register(rhs),
+        }, JumpIfFalse { condition, target }, value, Return { src }, Jump { target: end }, rest @ ..] =
+            code
+        {
+            if lhs != condition
+                || lhs == rhs
+                || target != end
+                || *end as usize != chunk.code.len() - rest.len()
+            {
+                return None;
+            }
+            bases.push(BaseCase {
+                left: load(a, *lhs)?,
+                right: load(b, *rhs)?,
+                test: Plan::comparison(op)?,
+                result: load(value, *src)?,
+            });
+            code = rest;
+        }
+        let [body @ .., Return { src }, Halt] = code else {
+            return None;
+        };
+        if bases.is_empty() || body.len() > 32 {
+            return None;
+        }
+        // Register aliases point at immutable slots. A function marker can
+        // only be consumed by a call, never as an ordinary integer operand.
+        const SELF: usize = usize::MAX;
+        let mut regs = [None; CALL_SLOTS];
+        let mut calls = 0;
+        let mut steps = Vec::with_capacity(body.len().min(8));
+        for op in body {
+            let number = |r: Register| regs[r as usize].filter(|&i| i != SELF);
+            let (dst, step) = match *op {
+                LoadConst { dst, constant } => {
+                    regs[dst as usize] = Some(literal(constant)?);
+                    continue;
+                }
+                LoadGlobal { dst, symbol } => {
+                    regs[dst as usize] = Some(if chunk.is_local(symbol) {
+                        param(symbol)?
+                    } else {
+                        IntegerCall::verify_owner(vm, f, symbol)?;
+                        SELF
+                    });
+                    continue;
+                }
+                Binary { ref op, lhs, rhs } => {
+                    let a = number(lhs)?;
+                    let b = match rhs {
+                        BinaryOperand::Constant(c) => literal(c)?,
+                        BinaryOperand::Register(r) => number(r)?,
+                    };
+                    (
+                        lhs,
+                        match op {
+                            TokenKind::Plus => RecStep::Add(a, b),
+                            TokenKind::Minus => RecStep::Sub(a, b),
+                            TokenKind::Multiply => RecStep::Mul(a, b),
+                            TokenKind::Modulo => RecStep::Rem(a, b),
+                            _ => return None,
+                        },
+                    )
+                }
+                Call {
+                    dst,
+                    callee,
+                    ref args,
+                } if regs[callee as usize] == Some(SELF) && args.len() == f.params.len() => {
+                    calls += 1;
+                    let b = if args.len() == 2 { number(args[1])? } else { 1 };
+                    (dst, RecStep::Call(number(args[0])?, b))
+                }
+                _ => return None,
+            };
+            regs[dst as usize] = Some(start + steps.len());
+            steps.push(step);
+        }
+        let result = regs[*src as usize]?;
+        if calls == 0 || start + steps.len() > CALL_SLOTS || result == SELF {
+            return None;
+        }
+        Some(Self {
+            slots,
+            bases,
+            steps,
+            start,
+            result,
+            cost: chunk.code.len(),
+            memo: if calls > 1 {
+                vec![None; MEMO_CAPACITY]
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    /// Stay within the scalar interpreter's work and depth limits. A single
+    /// recursive edge has no siblings and never needs a lookup or allocation.
+    fn run(&mut self, inputs: [i64; 2], depth: u8, remaining: &mut usize) -> Option<i64> {
+        *remaining = remaining.checked_sub(self.cost)?;
+        let mut s = self.slots;
+        [s[0], s[1]] = inputs;
+        for base in &self.bases {
+            if (base.test)(s[base.left], s[base.right]) {
+                return Some(s[base.result]);
+            }
+        }
+        let index =
+            (inputs[0] as usize ^ (inputs[1] as usize).wrapping_mul(37)) & (MEMO_CAPACITY - 1);
+        // A result computed with a smaller allowance is safe at a larger
+        // allowance too. Never let a hit bypass the remaining depth guard.
+        if let Some(Some(hit)) = self.memo.get(index) {
+            if hit.inputs == inputs && hit.depth <= depth {
+                return Some(hit.value);
+            }
+        }
+        for i in 0..self.steps.len() {
+            s[self.start + i] = match self.steps[i] {
+                RecStep::Add(a, b) => s[a].checked_add(s[b])?,
+                RecStep::Sub(a, b) => s[a].checked_sub(s[b])?,
+                RecStep::Mul(a, b) => s[a].checked_mul(s[b])?,
+                RecStep::Rem(a, b) => s[a].checked_rem(s[b])?,
+                RecStep::Call(a, b) => self.run([s[a], s[b]], depth.checked_sub(1)?, remaining)?,
+            };
+        }
+        let value = s[self.result];
+        if let Some(slot) = self.memo.get_mut(index) {
+            *slot = Some(MemoEntry {
+                inputs,
+                depth,
+                value,
+            });
+        }
+        Some(value)
+    }
+}
 
 impl IntegerCall<'_> {
     /// Require the original owner even if another script declares an identically named function.
+    fn verify_owner(vm: &Vm, function: &FunctionChunk, symbol: SymbolId) -> Option<()> {
+        let name = function.chunk.symbols.name(symbol)?;
+        let Value::BoundFunction(id, owner) = vm.global_value_for_name(name)? else {
+            return None;
+        };
+        std::ptr::eq(owner.functions.get(id)?, function).then_some(())
+    }
+
+    /// Reuse a successful lookup only within this isolated arithmetic frame.
     fn resolve_self(&mut self, symbol: SymbolId) -> Option<Scalar> {
         if self.recursive != Some(symbol) {
-            let name = self.function.chunk.symbols.name(symbol)?;
-            let Value::BoundFunction(id, owner) = self.vm.global_value_for_name(name)? else {
-                return None;
-            };
-            if !std::ptr::eq(owner.functions.get(id)?, self.function) {
-                return None;
-            }
+            Self::verify_owner(self.vm, self.function, symbol)?;
             self.recursive = Some(symbol);
         }
         Some(Scalar::Recursive)
@@ -1184,6 +1463,15 @@ impl Vm {
         {
             return None;
         }
+        if let Some(mut plan) = Recurrence::compile(self, function) {
+            let mut inputs = [0; 2];
+            for (slot, value) in inputs.iter_mut().zip(args) {
+                let Value::Int(n) = value else { return None };
+                *slot = *n;
+            }
+            let mut remaining = CALL_WORK;
+            return plan.run(inputs, CALL_DEPTH, &mut remaining).map(Value::Int);
+        }
         let mut locals = [Scalar::Unset; CALL_SLOTS];
         for (param, arg) in function.params.iter().zip(args) {
             let Value::Int(n) = arg else { return None };
@@ -1193,9 +1481,9 @@ impl Vm {
             vm: self,
             function,
             recursive: None,
-            remaining: 1 << 21,
+            remaining: CALL_WORK,
         }
-        .run(locals, 24)?
+        .run(locals, CALL_DEPTH)?
         .value()
     }
 

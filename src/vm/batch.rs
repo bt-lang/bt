@@ -80,6 +80,30 @@ pub(super) enum Transform {
     Each,
 }
 
+impl Transform {
+    /// Avoid preallocating a full array for an empty or sparse filter.
+    fn output(self, len: usize) -> Vec<Value> {
+        Vec::with_capacity(match self {
+            Self::Map => len,
+            Self::Filter => len.min(64),
+            Self::Each => 0,
+        })
+    }
+
+    /// Estimate selectivity once after observing the first 64 matches.
+    #[inline]
+    fn select(output: &mut Vec<Value>, item: &Value, index: usize, len: usize) {
+        if output.len() == 64 {
+            let estimate = len.saturating_mul(65) / (index + 1);
+            output.reserve(estimate.saturating_sub(64).min(8192));
+        }
+        output.push(match item {
+            Value::Object(obj) => Value::Object(Rc::clone(obj)),
+            _ => item.clone(),
+        });
+    }
+}
+
 /// The same symbol may be read repeatedly but only needs one frame lookup.
 struct Batch<'a> {
     /// Owner of the immutable constants and instructions.
@@ -528,6 +552,432 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// Scratch values for scalar and record loops. They have no destructor and
+/// cannot alias mutable VM state. A string pipeline retains only the position
+/// of its source, so overwritten results never need their own allocation.
+#[derive(Clone, Copy)]
+enum Cell {
+    /// Undeclared binding or consumed temporary.
+    Unset,
+    /// Explicit empty value.
+    Empty,
+    /// Explicit JSON or BT null.
+    Null,
+    /// Boolean result or input.
+    Bool(bool),
+    /// Exact integer.
+    Int(i64),
+    /// Floating-point number.
+    Float(f64),
+    /// Source row, field offset and validated chain to apply on export.
+    Text(usize, u16, u16),
+}
+
+impl Cell {
+    /// Refuse implicit conversions or references when copying an input.
+    #[inline]
+    fn read(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Int(n) => Self::Int(*n),
+            Value::Float(n) => Self::Float(*n),
+            Value::Bool(b) => Self::Bool(*b),
+            Value::Null => Self::Null,
+            Value::Empty => Self::Empty,
+            _ => return None,
+        })
+    }
+
+    /// Restore the precise scalar type. Missing bindings must re-enter the VM.
+    #[inline]
+    fn value(self) -> Option<Value> {
+        Some(match self {
+            Self::Int(n) => Value::Int(n),
+            Self::Float(n) => Value::Float(n),
+            Self::Bool(b) => Value::Bool(b),
+            Self::Null => Value::Null,
+            Self::Empty => Value::Empty,
+            _ => return None,
+        })
+    }
+
+    /// Apply the normal scalar truth table without materializing a VM value.
+    #[inline]
+    fn truth(self) -> Option<bool> {
+        Some(match self {
+            Self::Bool(b) => b,
+            Self::Int(n) => n != 0,
+            Self::Float(n) => n != 0.0,
+            Self::Null | Self::Empty => false,
+            _ => return None,
+        })
+    }
+
+    /// Keep checked integer arithmetic and the VM's comparison/coercion rules.
+    #[inline]
+    fn binary(self, op: &TokenKind, rhs: Self) -> Option<Self> {
+        use TokenKind::*;
+        Some(match (op, self, rhs) {
+            (Plus, Self::Int(a), Self::Int(b)) => Self::Int(a.checked_add(b)?),
+            (Minus, Self::Int(a), Self::Int(b)) => Self::Int(a.checked_sub(b)?),
+            (Multiply, Self::Int(a), Self::Int(b)) => Self::Int(a.checked_mul(b)?),
+            (Greater, Self::Int(a), Self::Int(b)) => Self::Bool(a as f64 > b as f64),
+            (GreaterEqual, Self::Int(a), Self::Int(b)) => Self::Bool(a as f64 >= b as f64),
+            (Multiply, Self::Int(a), Self::Float(b)) => Self::Float(a as f64 * b),
+            (Plus, Self::Float(a), Self::Float(b)) => Self::Float(a + b),
+            (StrictEqual | StrictNotEqual, a, Self::Null) if !matches!(a, Self::Unset) => {
+                Self::Bool(matches!(a, Self::Null) == matches!(op, StrictEqual))
+            }
+            _ => Self::read(&Batch::binary(op, &self.value()?, &rhs.value()?)?)?,
+        })
+    }
+}
+
+/// Short forward-only operations over private registers and binding slots.
+/// All offsets and field names are resolved before the first row runs.
+#[derive(Clone, Copy)]
+enum RecordOp<'a> {
+    /// Copy a scalar from the current row.
+    Field(u16, u16),
+    /// Invoke the known native int conversion on a borrowed field.
+    Integer(u16, u16),
+    /// Retain a source for a non-escaping, pure text chain.
+    Text(u16, u16, u16),
+    /// Load a binding or constant into a register.
+    Load(u16, u16),
+    /// Store a register into a binding, optionally consuming it.
+    Store(u16, u16, bool),
+    /// Compute into the left register.
+    Binary(u16, &'a TokenKind, u16),
+    /// Accumulate into a binding.
+    Add(u16, u16),
+    /// Apply a checked increment or decrement.
+    Step(u16, i64),
+    /// Branch on a scalar condition, preserving short-circuit operands.
+    Branch(u16, bool, usize),
+    /// Unconditional forward branch.
+    Jump(usize),
+}
+
+/// Per-traversal code and scratch space. Replacing or expanding a decoded
+/// object invalidates the layout guard without changing any saved indices.
+struct RecordPlan<'a> {
+    /// Keep the key list stable, or bind the scalar parameter directly.
+    keys: Option<Rc<[String]>>,
+    /// Register slots, symbol slots, then immutable literals.
+    slots: Vec<Cell>,
+    /// Validated operations with jump targets in operation coordinates.
+    ops: Vec<RecordOp<'a>>,
+    /// Pure pipelines indexed by deferred string results.
+    chains: Vec<TextChain>,
+    /// First binding after the private registers.
+    base: usize,
+}
+
+impl<'a> RecordPlan<'a> {
+    /// Lower only already validated batches. Reject branches into the middle
+    /// of fused field accesses, calls or string operations.
+    fn compile(batch: &Batch<'a>, items: &[Value]) -> Option<Self> {
+        use Instruction::*;
+        if items.len() < 32 {
+            return None;
+        }
+        let keys = match items.first()? {
+            Value::Object(first) => Some(first.record_layout()?),
+            value => {
+                Cell::read(value)?;
+                None
+            }
+        };
+        let chunk = batch.chunk;
+        let base = batch.regs.len();
+        let mut slots = vec![Cell::Unset; base];
+        slots.extend(
+            batch
+                .vars
+                .iter()
+                .map(|v| v.as_ref().and_then(Cell::read).unwrap_or(Cell::Unset)),
+        );
+        let code = &chunk.code[batch.start..batch.end];
+        let binding = |symbol| (base + symbol as usize) as u16;
+        let name = |id: u32| match chunk.constants.get(id as usize)? {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let field = |id| {
+            let key = name(id)?;
+            keys.as_ref()?
+                .iter()
+                .position(|s| s == key)
+                .and_then(|i| u16::try_from(i).ok())
+        };
+        let literal = |id: u32, slots: &mut Vec<Cell>| {
+            slots.push(Cell::read(chunk.constants.get(id as usize)?)?);
+            Some((slots.len() - 1) as u16)
+        };
+        let mut positions = [usize::MAX; 65];
+        let mut ops = Vec::with_capacity(code.len());
+        let mut chains = Vec::new();
+        let mut ip = 0;
+        while ip < code.len() {
+            positions[ip] = ops.len();
+            let op = &code[ip];
+            ip += 1;
+            let step = match *op {
+                LoadGlobal { dst, symbol } if symbol == batch.row && keys.is_some() => {
+                    let GetConstProperty { object, key } = *code.get(ip)? else {
+                        return None;
+                    };
+                    if object != dst {
+                        return None;
+                    }
+                    ip += 1;
+                    let col = field(key)?;
+                    let mut chain = TextChain {
+                        ops: [TextOp::Trim; 16],
+                        len: 0,
+                    };
+                    while let [GetConstProperty { object, key }, Call {
+                        dst: out,
+                        callee,
+                        args,
+                    }, ..] = &code[ip..]
+                    {
+                        if *object != dst || *out != dst || *callee != dst || !args.is_empty() {
+                            break;
+                        }
+                        let method = TextOp::parse(name(*key)?)?;
+                        if method == TextOp::Len {
+                            return None;
+                        }
+                        *chain.ops.get_mut(chain.len)? = method;
+                        chain.len += 1;
+                        ip += 2;
+                    }
+                    if chain.len == 0 {
+                        RecordOp::Field(dst as u16, col)
+                    } else {
+                        // Only scans without a deadline may defer string work.
+                        // Leave callback return values and budget checks in Batch.
+                        if !matches!(code.get(ip), Some(StoreMove { src, .. }) if *src == dst) {
+                            return None;
+                        }
+                        chains.push(chain);
+                        RecordOp::Text(dst as u16, col, (chains.len() - 1) as u16)
+                    }
+                }
+                LoadGlobal { dst, symbol } => {
+                    if matches!(&batch.vars[symbol as usize], Some(Value::NativeFunction(n)) if n == "int")
+                    {
+                        let [LoadGlobal {
+                            dst: arg,
+                            symbol: row,
+                        }, GetConstProperty { object, key }, Call {
+                            dst: out,
+                            callee,
+                            args,
+                        }, ..] = &code[ip..]
+                        else {
+                            return None;
+                        };
+                        if *row != batch.row
+                            || *callee != dst
+                            || *out != dst
+                            || *arg == dst
+                            || object != arg
+                            || args.as_slice() != [*arg]
+                        {
+                            return None;
+                        }
+                        ip += 3;
+                        RecordOp::Integer(dst as u16, field(*key)?)
+                    } else {
+                        RecordOp::Load(dst as u16, binding(symbol))
+                    }
+                }
+                LoadConst { dst, constant } => {
+                    RecordOp::Load(dst as u16, literal(constant, &mut slots)?)
+                }
+                StoreMove { symbol, src } | StoreGlobal { symbol, src } => {
+                    RecordOp::Store(binding(symbol), src as u16, matches!(op, StoreMove { .. }))
+                }
+                Binary { ref op, lhs, rhs } => RecordOp::Binary(
+                    lhs as u16,
+                    op,
+                    match rhs {
+                        BinaryOperand::Register(r) => r as u16,
+                        BinaryOperand::Constant(c) => literal(c, &mut slots)?,
+                    },
+                ),
+                StepBinding { symbol, delta } => RecordOp::Step(binding(symbol), i64::from(delta)),
+                AddAssign { symbol, rhs } => RecordOp::Add(binding(symbol), rhs as u16),
+                JumpIfFalse { condition, target }
+                | KeepIfFalse { condition, target }
+                | KeepIfTrue { condition, target } => RecordOp::Branch(
+                    condition as u16,
+                    matches!(op, KeepIfTrue { .. }),
+                    target as usize - batch.start,
+                ),
+                Jump { target } if target as usize == ip + batch.start => continue,
+                Jump { target } => RecordOp::Jump(target as usize - batch.start),
+                _ => return None,
+            };
+            ops.push(step);
+        }
+        positions[code.len()] = ops.len();
+        for op in &mut ops {
+            if let RecordOp::Branch(_, _, to) | RecordOp::Jump(to) = op {
+                *to = *positions.get(*to)?;
+                if *to == usize::MAX {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            keys,
+            slots,
+            ops,
+            chains,
+            base,
+        })
+    }
+
+    /// Run the same compact program for every guarded row. All writes stay
+    /// private until the last row and every result passes its type checks.
+    fn execute(
+        mut self,
+        batch: &mut Batch<'_>,
+        items: &[Value],
+        transform: Option<(Transform, usize)>,
+        budget: Option<&crate::io::ExecutionBudget>,
+    ) -> Option<Vec<Value>> {
+        use RecordOp::*;
+        if !self.chains.is_empty() && (budget.is_some() || transform.is_some()) {
+            return None;
+        }
+        let mut dirty = vec![false; batch.vars.len()];
+        let mut output = transform.map_or_else(Vec::new, |(kind, _)| kind.output(items.len()));
+        let slots = &mut self.slots;
+        for (row, item) in items.iter().enumerate() {
+            if let Some(b) = budget {
+                b.check().ok()?;
+            }
+            let record = if let Some(keys) = &self.keys {
+                let Value::Object(obj) = item else {
+                    return None;
+                };
+                Some(obj.record_values(keys)?)
+            } else {
+                slots[self.base + batch.row as usize] = Cell::read(item)?;
+                None
+            };
+            // A scalar plan cannot contain field operations.
+            let fields = record.as_deref().unwrap_or_default();
+            for &i in &batch.reset {
+                slots[self.base + i] = Cell::Empty;
+            }
+            let mut ip = 0;
+            while let Some(&op) = self.ops.get(ip) {
+                ip += 1;
+                match op {
+                    Field(d, i) => slots[d as usize] = Cell::read(&fields[i as usize])?,
+                    Integer(d, i) => {
+                        if let Some(b) = budget {
+                            b.check().ok()?;
+                        }
+                        let value = &fields[i as usize];
+                        if !matches!(
+                            value,
+                            Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Str(_)
+                                | Value::Bool(_)
+                                | Value::Null
+                                | Value::Empty
+                        ) {
+                            return None;
+                        }
+                        slots[d as usize] = Cell::Int(value.to_i64_lossy());
+                    }
+                    Text(d, i, chain) => {
+                        if !matches!(fields[i as usize], Value::Str(_)) {
+                            return None;
+                        }
+                        slots[d as usize] = Cell::Text(row, i, chain);
+                    }
+                    Load(d, i) => {
+                        let v = slots[i as usize];
+                        if matches!(v, Cell::Unset) {
+                            return None;
+                        }
+                        slots[d as usize] = v;
+                    }
+                    Binary(d, op, r) => {
+                        slots[d as usize] = slots[d as usize].binary(op, slots[r as usize])?
+                    }
+                    Store(d, r, take) => {
+                        slots[d as usize] = slots[r as usize];
+                        dirty[d as usize - self.base] = true;
+                        if take {
+                            slots[r as usize] = Cell::Unset;
+                        }
+                    }
+                    Add(d, r) => {
+                        slots[d as usize] =
+                            slots[d as usize].binary(&TokenKind::Plus, slots[r as usize])?;
+                        dirty[d as usize - self.base] = true;
+                    }
+                    Step(d, delta) => {
+                        let Cell::Int(n) = slots[d as usize] else {
+                            return None;
+                        };
+                        slots[d as usize] = Cell::Int(n.checked_add(delta)?);
+                        dirty[d as usize - self.base] = true;
+                    }
+                    Branch(r, when, to) => {
+                        if slots[r as usize].truth()? == when {
+                            ip = to;
+                        }
+                    }
+                    Jump(to) => ip = to,
+                }
+            }
+            if let Some((kind, src)) = transform {
+                match kind {
+                    Transform::Map => output.push(slots[src].value()?),
+                    Transform::Filter if slots[src].truth()? => {
+                        Transform::select(&mut output, item, row, items.len());
+                    }
+                    _ => (),
+                }
+            }
+        }
+        // Collect first: a late guard failure must leave Batch ready to retry
+        // from the original bindings, even with captured or aliased objects.
+        let mut writes = Vec::new();
+        for (i, changed) in dirty.iter().enumerate() {
+            if !changed {
+                continue;
+            }
+            let value = match slots[self.base + i] {
+                Cell::Text(row, col, chain) => {
+                    let Value::Object(obj) = &items[row] else {
+                        return None;
+                    };
+                    let fields = obj.record_values(self.keys.as_ref()?)?;
+                    self.chains[chain as usize].eval(fields[col as usize].clone())?
+                }
+                v => v.value()?,
+            };
+            writes.push((i, value));
+        }
+        for (i, v) in writes {
+            batch.vars[i] = Some(v);
+        }
+        batch.dirty = dirty;
+        Some(output)
+    }
+}
+
 /// A validated string pipeline can be reused for an entire record scan.
 /// The fixed limit also bounds speculation on user-defined functions.
 pub(super) struct TextChain {
@@ -656,38 +1106,37 @@ impl Vm {
             None,
             Some(captures),
         )?;
-        // A filter can reject every row. Start small and reserve from the
-        // observed selectivity only once we have a useful sample.
-        let mut output = Vec::with_capacity(match transform {
-            Transform::Map => source.len(),
-            Transform::Filter => source.len().min(64),
-            Transform::Each => 0,
-        });
         let budget = self.execution_budget.as_deref();
-        for (index, item) in source.iter().enumerate() {
-            if let Some(b) = budget {
-                b.check().ok()?;
-            }
-            batch.run(item, budget)?;
-            let result = &mut batch.regs[*src as usize];
-            if matches!(result, Value::NativeFunction(_)) {
-                return None;
-            }
-            match transform {
-                Transform::Map => output.push(std::mem::replace(result, Value::Empty)),
-                Transform::Filter if result.is_truthy() => {
-                    if output.len() == 64 {
-                        let estimate = source.len().saturating_mul(65) / (index + 1);
-                        output.reserve(estimate.saturating_sub(64).min(8192));
-                    }
-                    output.push(match item {
-                        Value::Object(obj) => Value::Object(Rc::clone(obj)),
-                        _ => item.clone(),
-                    });
+        let output = if let Some(output) = RecordPlan::compile(&batch, &source).and_then(|plan| {
+            plan.execute(
+                &mut batch,
+                &source,
+                Some((transform, *src as usize)),
+                budget,
+            )
+        }) {
+            output
+        } else {
+            let mut output = transform.output(source.len());
+            for (index, item) in source.iter().enumerate() {
+                if let Some(b) = budget {
+                    b.check().ok()?;
                 }
-                _ => (),
+                batch.run(item, budget)?;
+                let result = &mut batch.regs[*src as usize];
+                if matches!(result, Value::NativeFunction(_)) {
+                    return None;
+                }
+                match transform {
+                    Transform::Map => output.push(std::mem::replace(result, Value::Empty)),
+                    Transform::Filter if result.is_truthy() => {
+                        Transform::select(&mut output, item, index, source.len());
+                    }
+                    _ => (),
+                }
             }
-        }
+            output
+        };
         for (i, cell) in captures.iter().enumerate() {
             if batch.dirty.get(i) == Some(&true) && !chunk.is_local(i as SymbolId) {
                 if let Some(cell) = cell {
@@ -784,11 +1233,16 @@ impl Vm {
             return None;
         }
         let mut batch = Batch::prepare(self, chunk, start..end, row, locals, None)?;
-        for item in items {
-            if !matches!(item, Value::Object(_)) {
-                return None;
+        if RecordPlan::compile(&batch, items)
+            .and_then(|plan| plan.execute(&mut batch, items, None, None))
+            .is_none()
+        {
+            for item in items {
+                if !matches!(item, Value::Object(_)) {
+                    return None;
+                }
+                batch.run(item, None)?;
             }
-            batch.run(item, None)?;
         }
         let mut writes = vec![(row, items.last()?.clone())];
         for (i, dirty) in batch.dirty.into_iter().enumerate() {
