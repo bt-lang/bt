@@ -108,6 +108,20 @@ Run `python tools/quality/verify-language.py --bt target/perf/bt.exe` to check a
 
 ## Local performance iteration
 
+### Desktop runtime
+
+For an explicit desktop size or performance comparison, build `bt-app` with the optional `desktop-perf` profile. It uses four code generation units, optimizes BT and JSON processing for speed, and prioritizes size for other dependencies. It disables incremental compilation and uses the same abort-on-panic behavior as packaged releases. An unexpected Rust panic ends the process. The full release LTO pass remains disabled. Keep using the default development build for normal edits and the release gate for distribution.
+
+On Windows, save the baseline runtime in a separate directory before rebuilding. Use the same features on both sides. Run the packaged WebView2 benchmarks with Node.js 20 or newer. The normal run uses 1,000 rows and 100,000 loop iterations. `--stress` increases these to 10,000 rows and 2,000,000 iterations. The first round (`round = 0`) warms up the applications. Compare the remaining rounds, splitting startup results by the simulated backend delay (`heavy`). If comparing different profiles, report the compiler changes alongside the source changes.
+
+```powershell
+cargo build --locked --profile desktop-perf --features desktop,tauri/custom-protocol --bin bt-app
+node tools/quality/benchmark-desktop.mjs baseline/bt-app.exe target/desktop-perf/bt-app.exe 8
+node tools/quality/benchmark-desktop.mjs baseline/bt-app.exe target/desktop-perf/bt-app.exe 8 --stress
+```
+
+### CLI and Web
+
 Build the optimized performance CLI with `cargo build --locked --profile perf --bin bt` and pass `-BtPath target/perf/bt.exe` to the benchmark script. This incremental profile optimizes the VM for speed and dependencies for size. Keep the release profile for formal releases. Compare the same profile, machine, workload and concurrency, and keep both executable hashes and JSON reports. Development timings do not predict production throughput. The benchmark script defaults to `target/perf/bt`; `-Build` runs `cargo build --locked --profile perf --bin bt`. Formal release gates continue to pass the release executable explicitly.
 
 ```powershell

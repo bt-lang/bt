@@ -86,12 +86,28 @@ codegen-units = 16
 [profile.perf.package."*"]
 opt-level = "s"
 
+# Compare compact desktop runtimes without changing incremental CLI benchmarks.
+# Match the packaged panic strategy, but keep the full release LTO pass out of local builds.
+[profile.desktop-perf]
+inherits = "perf"
+opt-level = 2
+codegen-units = 4
+incremental = false
+panic = "abort"
+
+[profile.desktop-perf.package."*"]
+opt-level = "z"
+
+# Every desktop call crosses the JSON boundary, including table payloads.
+[profile.desktop-perf.package.serde_json]
+opt-level = 2
+
 # Keep dependencies compact while optimizing the interpreter for throughput.
 [profile.release]
 opt-level = "z"          # Optimize for size (s or z; z is more aggressive).
 lto = true               # Link-time optimization removes unused code.
 codegen-units = 1        # Fewer parallel codegen units allow better optimization.
-strip = true             # Strip symbols to reduce binary size by roughly 30-50%.
+strip = true             # Do not ship debug symbols.
 panic = "abort"          # Omit panic stack-unwinding code.
 
 [profile.release.package.bt]

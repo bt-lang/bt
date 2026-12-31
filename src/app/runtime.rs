@@ -7,9 +7,14 @@ use crate::app::vm_bridge::{AppVmHandle, AppVmStartup};
 use crate::bundle::footer::read_bundle_from_exe;
 use crate::bundle::package::BtrPackage;
 use crate::error::BtError;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use tauri::utils::acl::{
+    capability::Capability, manifest::Manifest, resolved::Resolved, ExecutionContext,
+};
+use tauri::utils::platform::Target;
 use tauri::{Manager, WebviewUrl};
 use url::Url;
 
@@ -331,8 +336,82 @@ pub fn start_app(target: Option<PathBuf>, app_args: Vec<String>) -> Result<(), B
             }
             Ok(())
         })
-        .run(tauri::generate_context!("src-tauri/tauri.conf.json"))
+        .run(desktop_context()?)
         .map_err(|err| BtError::Tauri(err.to_string()))
+}
+
+/// Install the complete, embedded Tauri ACL before any window or handler can run.
+/// A malformed manifest is a startup error and never falls back to unrestricted IPC.
+fn desktop_context() -> Result<tauri::Context<tauri::Wry>, BtError> {
+    let mut context = tauri::generate_context!("src-tauri/tauri.conf.json");
+    let manifests = serde_json::from_slice(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/acl-manifests.json"
+    )))
+    .map_err(|err| BtError::Tauri(err.to_string()))?;
+    let inputs = serde_json::from_slice(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/bt-capabilities.json"
+    )))
+    .map_err(|err| BtError::Tauri(err.to_string()))?;
+    let capabilities = tauri::utils::acl::get_capabilities(context.config(), inputs, None)
+        .map_err(|err| BtError::Tauri(err.to_string()))?;
+    let resolved = resolve_desktop_acl(&manifests, capabilities)?;
+    *context.runtime_authority_mut() = tauri::runtime_authority!(manifests, resolved);
+    Ok(context)
+}
+
+/// Compile each capability's URL patterns once. Tauri resolves the command list
+/// and all window filters separately for each capability, preserving their order.
+/// Scoped rules require global scope IDs, so those use the stock resolver.
+fn resolve_desktop_acl(
+    manifests: &BTreeMap<String, Manifest>,
+    capabilities: BTreeMap<String, Capability>,
+) -> Result<Resolved, BtError> {
+    let resolve = |inputs| {
+        Resolved::resolve(manifests, inputs, Target::current())
+            .map_err(|err| BtError::Tauri(err.to_string()))
+    };
+    if capabilities.values().any(|cap| !cap.local) {
+        return resolve(capabilities);
+    }
+    let mut acl = resolve(BTreeMap::new())?;
+    for (id, capability) in &capabilities {
+        let mut local = capability.clone();
+        let remote = local.remote.take();
+        let rules = resolve(BTreeMap::from([(id.clone(), local)]))?;
+        if !rules.command_scope.is_empty() || !rules.global_scope.is_empty() {
+            return resolve(capabilities);
+        }
+        let mut contexts = vec![ExecutionContext::Local];
+        if let Some(remote) = remote {
+            for pattern in remote.urls {
+                let url = pattern.parse().map_err(|_| {
+                    BtError::Tauri(format!("Invalid desktop capability URL: {pattern}"))
+                })?;
+                contexts.push(ExecutionContext::Remote { url });
+            }
+        }
+        // Never pool rules across origins. Every copy retains the exact window
+        // and webview matchers Tauri assigned to this allow or deny entry.
+        for (source, dest) in [
+            (rules.allowed_commands, &mut acl.allowed_commands),
+            (rules.denied_commands, &mut acl.denied_commands),
+        ] {
+            for (command, entries) in source {
+                let out = dest.entry(command).or_default();
+                out.reserve(entries.len() * contexts.len());
+                for rule in entries {
+                    for context in &contexts {
+                        let mut copy = rule.clone();
+                        copy.context = context.clone();
+                        out.push(copy);
+                    }
+                }
+            }
+        }
+    }
+    Ok(acl)
 }
 
 /// Loads the initial runtime from the current executable and working directory.
@@ -747,6 +826,64 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Compare every resolved origin, label filter, scope ID and rule order with
+    /// Tauri, including the separate screen overlay and a synthetic deny entry.
+    #[test]
+    fn shared_remote_patterns_match_tauri_permissions() {
+        let mut manifests: BTreeMap<String, Manifest> = serde_json::from_slice(include_bytes!(
+            concat!(env!("OUT_DIR"), "/acl-manifests.json")
+        ))
+        .unwrap();
+        let inputs: BTreeMap<String, Capability> = serde_json::from_slice(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/bt-capabilities.json"
+        )))
+        .unwrap();
+        let compare = |manifests: &BTreeMap<String, Manifest>,
+                       inputs: BTreeMap<String, Capability>| {
+            let expected = Resolved::resolve(manifests, inputs.clone(), Target::current()).unwrap();
+            let actual = resolve_desktop_acl(manifests, inputs).unwrap();
+            assert_eq!(actual.has_app_acl, expected.has_app_acl);
+            assert_eq!(actual.allowed_commands, expected.allowed_commands);
+            assert_eq!(actual.denied_commands, expected.denied_commands);
+            assert_eq!(actual.command_scope.len(), expected.command_scope.len());
+            assert_eq!(actual.global_scope.len(), expected.global_scope.len());
+        };
+        assert!(inputs["default"].remote.is_some());
+        assert!(inputs["screen-overlay"].remote.is_some());
+        compare(&manifests, inputs.clone());
+
+        let mut small = inputs;
+        small
+            .get_mut("default")
+            .unwrap()
+            .permissions
+            .retain(|p| p.identifier().get() == "allow-bt-call");
+        let app = tauri::utils::acl::APP_ACL_KEY;
+        manifests
+            .get_mut(app)
+            .unwrap()
+            .permissions
+            .get_mut("allow-bt-call")
+            .unwrap()
+            .commands
+            .deny
+            .push("blocked".into());
+        compare(&manifests, small.clone());
+        let mut remote_only = small.clone();
+        remote_only.get_mut("default").unwrap().local = false;
+        compare(&manifests, remote_only);
+        manifests
+            .get_mut(app)
+            .unwrap()
+            .permissions
+            .get_mut("allow-bt-call")
+            .unwrap()
+            .scope
+            .allow = Some(vec![]);
+        compare(&manifests, small);
+    }
 
     /// A static first page cannot bypass VM initialization, including failed startup.
     #[test]

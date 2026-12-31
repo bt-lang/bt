@@ -253,8 +253,7 @@ fn find_rc_exe_from_windows_sdk() -> std::io::Result<std::path::PathBuf> {
 ///
 /// The project root is the Cargo package root, while Tauri configuration lives under
 /// `src-tauri`. Parse `src-tauri/capabilities` and `src-tauri/permissions` directly and write
-/// the results to `OUT_DIR`. These files are only used for compile-time permission resolution;
-/// they do not add Tauri/WebView2 linkage to `bt_cli.exe`.
+/// the results to `OUT_DIR`. Only the desktop binary embeds the permission data.
 fn write_tauri_acl_files() {
     use std::collections::BTreeMap;
     use std::env;
@@ -264,8 +263,9 @@ fn write_tauri_acl_files() {
     println!("cargo:rerun-if-changed=src-tauri/permissions");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is not set"));
-    let capabilities = tauri_utils::acl::build::parse_capabilities("src-tauri/capabilities/**/*")
-        .expect("Failed to parse Tauri capabilities");
+    let mut capabilities =
+        tauri_utils::acl::build::parse_capabilities("src-tauri/capabilities/**/*")
+            .expect("Failed to parse Tauri capabilities");
     let permission_files = tauri_utils::acl::build::define_permissions(
         "src-tauri/permissions/**/*",
         "__app-acl__",
@@ -284,6 +284,18 @@ fn write_tauri_acl_files() {
         out_dir.join(tauri_utils::acl::ACL_MANIFESTS_FILE_NAME),
         &acl,
     );
+    // Tauri's generated context otherwise parses every URL pattern once per
+    // command at startup. Keep the full input for desktop_context and generate
+    // a local-only bootstrap context that cannot grant extra remote access.
+    write_json(out_dir.join("bt-capabilities.json"), &capabilities);
+    for capability in capabilities.values_mut() {
+        if let Some(remote) = capability.remote.take() {
+            for url in remote.urls {
+                url.parse::<tauri_utils::acl::RemoteUrlPattern>()
+                    .expect("Invalid desktop capability URL pattern");
+            }
+        }
+    }
     write_json(
         out_dir.join(tauri_utils::acl::CAPABILITIES_FILE_NAME),
         &capabilities,

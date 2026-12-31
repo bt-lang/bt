@@ -2,7 +2,7 @@ use crate::app::api::{self, ApiState};
 use crate::app::resource::ResourceSource;
 use crate::app::runtime::{AppRuntime, AppState};
 use crate::app::starter::CreateProjectInput;
-use crate::app::vm_bridge::VmCalls;
+use crate::app::vm_bridge;
 use crate::permission::{self, Capability};
 use serde_json::{json, Value as JsonValue};
 use std::path::PathBuf;
@@ -37,26 +37,12 @@ pub(super) fn with_vm_calls(
             invoke.resolver.reject("BT calls require JSON arguments");
             return true;
         };
-        let calls = if batch {
-            VmCalls::batch(&body["calls"])
+        let event = if !batch && body["localEvent"] != true && body.get("args").is_some() {
+            body["name"]
+                .as_str()
+                .map(|name| (window.clone(), name.to_owned()))
         } else {
-            match (body["name"].as_str(), body.get("args")) {
-                (Some(name), Some(args)) => Ok(VmCalls::Single(name.to_owned(), args.clone())),
-                _ => Err("bt.call() requires a function name and arguments".to_string()),
-            }
-        };
-        let calls = match calls {
-            Ok(calls) => calls,
-            Err(err) => {
-                invoke.resolver.reject(err);
-                return true;
-            }
-        };
-        let event = match &calls {
-            VmCalls::Single(name, _) if body["localEvent"] != true => {
-                Some((window.clone(), name.clone()))
-            }
-            _ => None,
+            None
         };
         let state = window.state::<AppState>();
         let vm = match state.lock_runtime() {
@@ -70,15 +56,25 @@ pub(super) fn with_vm_calls(
             invoke.resolver.reject("The current application has no app.main configured, so BT functions cannot be called");
             return true;
         };
-        // Tauri's resolver is single-use and thread-safe. The worker owns only the
-        // completion, never a VM handle or application mutex that could delay shutdown.
+        // Move the Tauri message into the existing bounded queue. Its borrowed
+        // JSON stays valid until conversion finishes, avoiding an entire cloned
+        // object tree (including a copy of every column name for every row).
+        let message = invoke.message;
         let resolver = invoke.resolver;
-        vm.enqueue(calls, move |result| {
-            if let Some((window, name)) = event {
-                api::production::dispatch_backend_event(&window, &name, result.is_ok());
-            }
-            resolver.respond(result.map(InvokeResponseBody::Json).map_err(Into::into));
-        });
+        vm.enqueue(
+            move |vm| {
+                let InvokeBody::Json(body) = message.payload() else {
+                    return Err("BT calls require JSON arguments".into());
+                };
+                vm_bridge::run_request(vm, body, batch)
+            },
+            move |result| {
+                if let Some((window, name)) = event {
+                    api::production::dispatch_backend_event(&window, &name, result.is_ok());
+                }
+                resolver.respond(result.map(InvokeResponseBody::Json).map_err(Into::into));
+            },
+        );
         true
     }
 }

@@ -101,6 +101,20 @@ powershell -ExecutionPolicy Bypass -File tools/quality/run-longrun.ps1 -Build -D
 
 ## 本地性能迭代
 
+### 桌面运行时
+
+明确需要对比桌面程序体积或性能时，可使用可选的 `desktop-perf` 配置构建 `bt-app`。该配置使用 4 个代码生成单元，BT 和 JSON 处理优先优化速度，其余依赖优先优化体积。它关闭增量编译，采用与打包发布版一致的 panic 处理方式，Rust 出现意外 panic 时进程会终止。正式版的完整 LTO 保持关闭。日常开发仍使用默认开发配置，对外分发仍须经过正式发布门禁。
+
+在 Windows 上，重新构建前先将基线运行时保存到独立目录，两侧使用相同的功能开关。使用 Node.js 20 或更高版本运行打包后的 WebView2 基准。常规测试使用 1,000 行表格和 10 万次循环，`--stress` 将负载提升至 10,000 行和 200 万次循环。第 0 轮（`round = 0`）用于预热。比较其余轮次时，按是否模拟后端等待（`heavy`）分别统计启动数据。对比不同编译配置时，应同时说明编译参数与源码变化。
+
+```powershell
+cargo build --locked --profile desktop-perf --features desktop,tauri/custom-protocol --bin bt-app
+node tools/quality/benchmark-desktop.mjs baseline/bt-app.exe target/desktop-perf/bt-app.exe 8
+node tools/quality/benchmark-desktop.mjs baseline/bt-app.exe target/desktop-perf/bt-app.exe 8 --stress
+```
+
+### 命令行和 Web
+
 运行 `cargo build --locked --profile perf --bin bt` 构建优化后的性能测试 CLI，向基准脚本传入 `-BtPath target/perf/bt.exe`。这个增量配置对虚拟机优先优化速度，对依赖优先优化体积。release 配置仅用于正式发布。对照必须使用同一构建配置、机器、负载和并发数，并保留两个可执行文件的哈希及 JSON 报告。开发构建耗时不能推算生产吞吐量。基准脚本默认使用 `target/perf/bt`，`-Build` 执行 `cargo build --locked --profile perf --bin bt`；正式发布门禁仍显式传入 release 可执行文件。
 
 ```powershell

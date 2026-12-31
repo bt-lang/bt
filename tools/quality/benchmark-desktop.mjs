@@ -1,24 +1,28 @@
 // Measure packaged desktop runtimes under identical WebView2 settings without a debugger.
-// Run with Node 20+ and two local dev builds, e.g. node tools/quality/benchmark-desktop.mjs old/bt-app.exe new/bt-app.exe 5
+// Run with Node 20+ and two local builds, e.g. node tools/quality/benchmark-desktop.mjs old/bt-app.exe new/bt-app.exe 8 [--stress]
 import assert from "node:assert/strict";
 import {spawn, spawnSync} from "node:child_process";
 import {mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, rmSync} from "node:fs";
+import {rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {once} from "node:events";
 
-const [oldExe, newExe, rounds = "5"] = process.argv.slice(2);
-assert.ok(process.platform === "win32" && oldExe && newExe && Number.isInteger(+rounds) && +rounds > 0,
-  "Expected two Windows bt-app.exe paths and an optional positive round count");
+const args = process.argv.slice(2);
+const stress = args.at(-1) === "--stress";
+if (stress) args.pop();
+const [oldExe, newExe, rounds = "5"] = args;
+assert.ok(process.platform === "win32" && args.length <= 3 && oldExe && newExe && Number.isInteger(+rounds) && +rounds > 0,
+  "Expected two Windows bt-app.exe paths, an optional positive round count and optional --stress");
 const root = mkdtempSync(join(tmpdir(), "bt-app-perf-"));
 const env = {...process.env, WEBVIEW2_USER_DATA_FOLDER: join(root, "webview"), TEMP:root, TMP:root};
 delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
 
 /** Run inside the test page. Validate observable results before reporting a measurement. */
-function probe() {
+function probe(stress) {
   const now = () => performance.now();
-  const t = {origin:performance.timeOrigin};
+  const t = {origin:performance.timeOrigin, stress};
   const check = (ok, message) => { if (!ok) throw new Error(message); };
   const wait = ms => new Promise(r => setTimeout(r,ms));
   const hidden = new Promise(resolve => {
@@ -86,8 +90,12 @@ function probe() {
       }
       const text='Hello "BT" 中文\n'.repeat(14000);
       await test("text",6,()=>bt.call("reflect",text),v=>v===text);
-      const rows=Array.from({length:1000},(_,id)=>({id,enabled:id%2===0,title:"Row "+id,amount:id+23.25}));
-      await test("rows",6,()=>bt.call("reflect",rows),v=>v.length===rows.length && v.every((r,i)=>r.id===i && r.title===rows[i].title && r.amount===rows[i].amount && r.enabled===rows[i].enabled));
+      const rows=Array.from({length:stress?10000:1000},(_,id)=>({id,enabled:id%2===0,title:"Row "+id,amount:id+23.25}));
+      await test("rows",stress?8:6,()=>bt.call("reflect",rows),v=>v.length===rows.length && v.every((r,i)=>r.id===i && r.title===rows[i].title && r.amount===rows[i].amount && r.enabled===rows[i].enabled));
+      // A data-dependent loop cannot be folded into a constant sum. The row
+      // checksum also exercises JSON input without returning the table to JS.
+      await test("dynamic",6,()=>bt.call("dynamic_loop",stress?2000000:100000),v=>v===(stress?67999969:3399969));
+      await test("aggregate",8,()=>bt.call("sum_enabled",rows),v=>v===(stress?25111250:261125));
       await test("asset",8,async()=> {
         const response=await fetch("payload.txt",{cache:"no-store"});
         return response.text();
@@ -132,11 +140,22 @@ function build(label, runtime) {
     resources:["app.json","main.bt","index.html","payload.txt"]};
   writeFileSync(join(cwd,"app.json"),JSON.stringify(config));
   writeFileSync(join(cwd,"payload.txt"),"BT".repeat(262144));
-  writeFileSync(join(cwd,"index.html"),'<!doctype html><meta charset=utf-8><body>BT performance check<script>('+probe.toString()+')()</script>');
+  writeFileSync(join(cwd,"index.html"),'<!doctype html><meta charset=utf-8><body>BT performance check<script>('+probe.toString()+')('+stress+')</script>');
   writeFileSync(join(cwd,"main.bt"), [
     "counter = 0",
     "fn increment() { counter += 1\n return counter }",
     "fn add(a,b) { a+b }",
+    "fn dynamic_loop(n) {",
+    "  let numbers = [3, 5, 13, 21, 34, 55, 89]",
+    "  let total = 0",
+    "  for i in n { total += numbers[(total + i) % 7] }",
+    "  return total",
+    "}",
+    "fn sum_enabled(rows) {",
+    "  let total = 0",
+    "  for item in rows { if item.enabled { total += item.amount } }",
+    "  return total",
+    "}",
     "fn missing_value() { empty }",
     "fn reflect(x) { x }",
     "fn slow() { sleep(200)\n return 42 }",
@@ -188,5 +207,6 @@ try {
     }
   }
 } finally {
-  rmSync(root,{recursive:true,force:true,maxRetries:10,retryDelay:250});
+  // GPU helpers can retain WebView2 cache files briefly after the window closes.
+  await rm(root,{recursive:true,force:true,maxRetries:20,retryDelay:300});
 }

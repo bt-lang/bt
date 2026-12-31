@@ -4,6 +4,10 @@ This file is the source of truth for user-visible changes that have not been pub
 
 ## English
 
+### 2026-12-31
+
+- Desktop apps start faster by reusing URL matchers across commands with the same window permissions. The main window and screen overlay keep their separate access rules. Large tables passed to `bt.call()` and `bt.call_batch()` no longer require a full JSON copy on the window thread. The optional `desktop-perf` Cargo profile builds a smaller local desktop runtime than `perf` on Windows, while retaining the default extensions and FFI.
+
 ### 2026-12-30
 
 - Reduced execution time for loops over JSON records, array callbacks with captured values, and small integer recursions. Repeated subproblems in eligible pure recursive functions can reuse results within a single call. Dynamic cases keep normal execution and error reporting.
@@ -12,6 +16,10 @@ This file is the source of truth for user-visible changes that have not been pub
 - Desktop window commands remain responsive during slow `bt.call()` requests. Large text replies avoid redundant conversion, and incoming table rows can share column names in memory. Use `await window.bt.call_batch([{name: 'add', args: [1, 2]}])` to send 1–128 ordered calls in one trip. Execution stops at the first failure without rolling back earlier calls.
 
 ## 简体中文
+
+### 2026-12-31
+
+- 桌面应用启动时，具有相同窗口权限的命令复用网址匹配规则，缩短启动时间。主窗口与截屏遮罩仍各自保留独立的访问限制。向 `bt.call()` 和 `bt.call_batch()` 传入大表格时，窗口线程不再复制整份 JSON 数据。在 Windows 上，可选的 Cargo 配置 `desktop-perf` 可构建比 `perf` 更小的本地桌面运行时，保留默认的扩展和 FFI 功能。
 
 ### 2026-12-30
 
